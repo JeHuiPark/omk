@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.2.1] - 2026-12-05
+
+### Bug Fixes
+
+- **build:** Add build preflight checks and install prerequisites (#18) (b124750)
+- **search:** Match Korean particle suffixes with prefix queries (#16) (65a59df)
+- **search:** Treat hyphen as a token separator in queries (#13) (eae369d)
+
 ## [v0.2.0] - 2026-11-22
 
 ### Features
