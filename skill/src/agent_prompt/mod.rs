@@ -382,8 +382,13 @@ If MCP tools are not yet mounted in the current session, invoke `{bin} mcp --vau
   - `source.class`: `"USER_EXPLICIT"` (stated/approved by user, Authority 1.0), `"AGENT_INFERRED"` (inferred by agent, Authority 0.6), or `"EXTERNAL_SYNC"`.
   - `source.type`: `"WIKI"` (`UPSERT_FULL`), `"MESSENGER"` (`APPEND_ONLY`), `"ISSUE_TRACKER"` (`STATE_PATCH`), `"CODE_REPO"` (`LINK_REFERENCE`), or `"GENERAL"`.
   ```bash
-  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"upsert_knowledge","params":{{"title":"<TITLE>","content":"<MARKDOWN_BODY>","source":{{"class":"USER_EXPLICIT","type":"WIKI","provider":"local"}},"tags":["<TAG>"]}}}}' | {bin} mcp --vault {vault}
+  printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"upsert_knowledge","params":{{"id":"<KEBAB_CASE_ID>","title":"<TITLE>","content":"<MARKDOWN_BODY>","source":{{"class":"USER_EXPLICIT","type":"WIKI","provider":"local"}},"tags":["<TAG>"]}}}}' | {bin} mcp --vault {vault}
   ```
+
+## 3. Authoring Rules for `upsert_knowledge`
+- **Standalone keywords (`title`, `tags`):** Include standalone core keywords without attached particles or suffixes in `title` and `tags` to improve recall across languages (including Korean).
+- **Descriptive `id`:** Supply a descriptive, human-readable kebab-case `id` (e.g., `postgres-storage-policy`) instead of leaving `id` empty, avoiding opaque `doc-<hash>` filenames.
+- **Timeless `content`:** Keep document `content` self-contained and timeless; do not leak ephemeral session labels (such as "Day 2", "today's chat", or turn numbers) into stored knowledge.
 "#,
         vault = vault_dir.display(),
         bin = binary_path.display()
@@ -801,5 +806,31 @@ mod tests {
         assert_eq!(configured_count, 4);
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_render_skill_markdown_includes_authoring_rules() {
+        let bin = PathBuf::from("/usr/local/bin/omk");
+        let vault = PathBuf::from("/tmp/example-vault");
+        let rendered = render_skill_markdown(&bin, &vault);
+
+        // Rule (a): standalone core keywords in title and tags without particles/suffixes
+        assert!(
+            rendered.contains("standalone core keywords")
+                && rendered.contains("particles or suffixes")
+                && rendered.contains("Korean"),
+            "SKILL.md must guide standalone keywords in title and tags"
+        );
+        // Rule (b): descriptive kebab-case id to avoid opaque doc-<hash> filenames
+        assert!(
+            rendered.contains("kebab-case `id`") && rendered.contains("doc-<hash>"),
+            "SKILL.md must guide descriptive kebab-case id"
+        );
+        // Rule (c): self-contained, timeless content without ephemeral session labels
+        assert!(
+            rendered.contains("self-contained and timeless")
+                && rendered.contains("ephemeral session labels"),
+            "SKILL.md must warn against ephemeral session labels in content"
+        );
     }
 }
