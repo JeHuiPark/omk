@@ -230,6 +230,21 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
       2. **Synthetic Workload Latency SLAs ($N$ docs, $T$ turns = $1.5T$ RPC calls):**
          - `search_knowledge`, `read_knowledge`, `upsert_knowledge`, `incremental_reconcile` 각각의 `Count`, `P50`, `P95`, `P99`, `Max` (`ms`) 및 하루 80턴 총 소요 시간(`total_workload_ms`)과 SLA 통과 여부를 출력해야 한다.
 
+### 3.7 REQ-PERF-007: 질의 정규화 규칙 (하이픈, 한국어 조사)
+- **3.7.1 Description and Priority:** 높은 우선순위 (도그푸딩 결함 이슈 #9, #10 해결). `search_knowledge` 수행 시 하이픈(`-`)이 포함된 본문 토큰과 한국어 조사·어미가 결합된 본문 단어가 질의에서 누락되지 않도록 질의 정규화 및 매칭 결과 요구사항을 정의합니다.
+- **3.7.2 Stimulus/Response Sequences:**
+  - *Stimulus 1:* 에이전트가 하이픈이 포함된 토큰(예: `purple-walrus-7731`)으로 `search_knowledge`를 호출함.
+  - *Response 1:* 검색 엔진은 하이픈을 기준으로 분할 색인된 본문 토큰들과 동일하게 매칭하여 해당 본문을 포함한 문서를 반환함.
+  - *Stimulus 2:* 에이전트가 조사 없는 단독 단어(예: `PostgreSQL`, `라즈베리파이`)로 `search_knowledge`를 호출함.
+  - *Response 2:* 검색 엔진은 본문에 한국어 조사나 어미가 붙은 형태로 색인된 단어(예: `"PostgreSQL로"`, `"라즈베리파이에"`)도 매칭하여 해당 문서를 반환함.
+- **3.7.3 Functional Requirements:**
+  - **하이픈 포함 질의 토큰 매칭 (#10):** 하이픈(`-`)을 포함하는 질의 토큰은 동일한 원문에서 색인된 본문 텍스트와 매칭되어야 한다(색인 측은 이미 하이픈을 기준으로 토큰을 분할하며, 기존 질의 측에서 하이픈을 제거하던 불일치를 해소해야 함). 예를 들어 `purple-walrus-7731` 질의는 해당 문자열을 포함한 본문을 찾아야 한다.
+  - **한국어 조사·어미 결합 본문 단어 매칭 (#9):** 질의 단어는 동일한 단어 뒤에 한국어 조사 또는 어미가 붙은 본문 단어와 매칭되어야 한다. 예를 들어 `PostgreSQL` 질의는 `"PostgreSQL로"`를, `라즈베리파이` 질의는 `"라즈베리파이에"`를 찾아야 한다.
+  - **단음절·2음절 단어 매칭 유지:** 1~2글자 길이의 짧은 단어(예: `db`, `앱`, `금액`)는 현재와 동일하게 정상 매칭되어야 한다.
+  - **문서 ID의 전문 색인 제외 유지:** 문서 ID는 전문(Full-text) 색인 대상에서 계속 제외하며(`id UNINDEXED`), ID 기반 단건 조회는 `read_knowledge`의 책임임을 명시하여 향후 잘못된 수정(ID를 전문 색인에 편입하는 등)을 방지한다.
+  - **정적 불변식 및 지연 시간 예산 유지:** [`MET-STATIC-07`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 및 [`MET-STATIC-08`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 불변식이 그대로 유지되어야 하며, 문서 수 $N = 3,000$ 기준 `search_knowledge` P95 지연 시간은 [§4.2](#42-scalability-장기-축적-확장성)의 기존 예산인 $4.0\text{ ms}$ 이내를 유지해야 한다.
+  - **매칭 방식 선정 보류 (Outcome-only Specification):** 본 요구사항은 매칭 구현 방식(접두어 질의 vs `trigram` 등)을 미리 고정하지 않으며, 구체적인 매칭 방식은 이슈 #9 해결 PR에 기록되는 후보 비교 실험 결과를 통해 결정한다.
+
 ---
 
 ## 4. Quality Attributes (Non-Functional Requirements)
@@ -259,3 +274,4 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
 | **`REQ-PERF-004`** | 다중 키워드 2단계 자동 `OR` 폴백 검색 (Adaptive FTS5 Recall) | `DEF-OBS-06` | `MET-STATIC-08` | `core/src/index/mod.rs`<br>`core/src/search/mod.rs`<br>`core/src/domain/mod.rs` | Unit Test (다중 키워드 부분 일치 시 `OR` 폴백 적중 검증) |
 | **`REQ-PERF-005`** | 쓰기 파이프라인(`upsert_knowledge`) I/O 및 직렬화 최적화 | `DEF-OBS-04`<br>`DEF-OBS-05` | `MET-STATIC-05` | `core/src/search/mod.rs`<br>`core/src/vault/mod.rs`<br>`core/src/index/mod.rs` | Unit Test (중복 해시 Upsert 시 불필요한 인덱스 재작성 생략 및 파이프라인 타이밍 검증) |
 | **`REQ-PERF-006`** | 정적/동적 성능 검증 CLI (`omk bench`) 및 불변식 자동화 테스트 | 전 구간 (`DEF-OBS-01` ~ `06`) | `MET-STATIC-01` ~ `08` 전체 | `skill/src/main.rs`<br>`skill/src/daemon/mod.rs`<br>`core/src/index/mod.rs`<br>`core/src/vault/mod.rs` | CLI Integration Test (`omk bench --docs 300 --turns 10 --json` 실행 시 모든 Static Invariants `PASS` 검증) |
+| **`REQ-PERF-007`** | 질의 정규화 규칙 (하이픈, 한국어 조사) | 도그푸딩 발견 결함 (`#9`, `#10`) | `MET-STATIC-07`<br>`MET-STATIC-08` | `core/src/index/mod.rs` | Unit Test (하이픈 및 한국어 조사 결합 질의 매칭 검증) 및 `omk bench` 정적 불변식·P95 SLA 검증 |
