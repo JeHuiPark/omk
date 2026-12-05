@@ -568,36 +568,35 @@ impl SqliteFtsIndexStore {
         out
     }
 
-    /// Normalizes a user/agent search string into a safe FTS5 `MATCH` expression supporting `AND` / `OR` (`REQ-SEARCH-001`).
+    /// Normalizes a user/agent search string into a safe FTS5 `MATCH` expression supporting `AND` / `OR`
+    /// and treating hyphens (`-`) as token separators (`REQ-SEARCH-001`, `REQ-PERF-007`).
     pub fn build_fts_query(raw: &str) -> Option<String> {
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
-        if tokens.is_empty() {
-            return None;
-        }
         let mut out_parts: Vec<String> = Vec::new();
         let mut prev_was_op = true;
-        for tok in tokens {
+        for tok in raw.split_whitespace() {
             let upper = tok.to_ascii_uppercase();
             if (upper == "AND" || upper == "OR") && !prev_was_op {
                 out_parts.push(upper);
                 prev_was_op = true;
                 continue;
             }
-            let cleaned: String = tok
-                .chars()
-                .filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '*' | ':' | '^' | '-'))
-                .collect();
-            if cleaned.is_empty() {
-                continue;
-            }
-            if !prev_was_op && !out_parts.is_empty() {
-                let last = out_parts.last().map(String::as_str).unwrap_or("");
-                if last != "AND" && last != "OR" {
-                    out_parts.push("AND".to_string());
+            for sub_tok in tok.split('-') {
+                let cleaned: String = sub_tok
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '*' | ':' | '^'))
+                    .collect();
+                if cleaned.is_empty() {
+                    continue;
                 }
+                if !prev_was_op && !out_parts.is_empty() {
+                    let last = out_parts.last().map(String::as_str).unwrap_or("");
+                    if last != "AND" && last != "OR" {
+                        out_parts.push("AND".to_string());
+                    }
+                }
+                out_parts.push(format!("\"{}\"", cleaned));
+                prev_was_op = false;
             }
-            out_parts.push(format!("\"{}\"", cleaned));
-            prev_was_op = false;
         }
         if prev_was_op && matches!(out_parts.last().map(String::as_str), Some("AND" | "OR")) {
             out_parts.pop();
@@ -610,19 +609,21 @@ impl SqliteFtsIndexStore {
     }
 
     /// Builds a 2nd-stage `OR` FTS5 query when the input has $\ge 2$ keywords and no explicit
-    /// `AND` / `OR` operators (`REQ-PERF-004`, `MET-STATIC-08`).
+    /// `AND` / `OR` operators, treating hyphens (`-`) as token separators (`REQ-PERF-004`, `REQ-PERF-007`, `MET-STATIC-08`).
     pub fn build_fts_or_fallback_query(raw: &str) -> Option<String> {
         let mut cleaned_tokens = Vec::new();
         for tok in raw.split_whitespace() {
             if tok.eq_ignore_ascii_case("AND") || tok.eq_ignore_ascii_case("OR") {
                 return None;
             }
-            let cleaned: String = tok
-                .chars()
-                .filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '*' | ':' | '^' | '-'))
-                .collect();
-            if !cleaned.is_empty() {
-                cleaned_tokens.push(format!("\"{}\"", cleaned));
+            for sub_tok in tok.split('-') {
+                let cleaned: String = sub_tok
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '*' | ':' | '^'))
+                    .collect();
+                if !cleaned.is_empty() {
+                    cleaned_tokens.push(format!("\"{}\"", cleaned));
+                }
             }
         }
         if cleaned_tokens.len() >= 2 {
@@ -1390,5 +1391,148 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_hyphen_token_separator_queries() {
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("purple-walrus-7731").as_deref(),
+            Some("\"purple\" AND \"walrus\" AND \"7731\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("fly.io").as_deref(),
+            Some("\"fly.io\"")
+        );
+        assert_eq!(SqliteFtsIndexStore::build_fts_query("-"), None);
+        assert_eq!(SqliteFtsIndexStore::build_fts_query("--"), None);
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("-foo-").as_deref(),
+            Some("\"foo\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("foo--bar").as_deref(),
+            Some("\"foo\" AND \"bar\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("foo AND -").as_deref(),
+            Some("\"foo\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("read-or-write").as_deref(),
+            Some("\"read\" AND \"or\" AND \"write\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_or_fallback_query(
+                "purple-walrus-7731 nonexistent_token"
+            )
+            .as_deref(),
+            Some("\"purple\" OR \"walrus\" OR \"7731\" OR \"nonexistent_token\"")
+        );
+        assert_eq!(SqliteFtsIndexStore::build_fts_or_fallback_query("-"), None);
+        assert_eq!(SqliteFtsIndexStore::build_fts_or_fallback_query("--"), None);
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_or_fallback_query("-foo-"),
+            None
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_or_fallback_query("read-or-write").as_deref(),
+            Some("\"read\" OR \"or\" OR \"write\"")
+        );
+
+        let db_path = std::env::temp_dir().join(format!(
+            "omk_idx_hyphen_query_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let store = SqliteFtsIndexStore::new(&db_path).expect("init sqlite store");
+
+        let hyphen_doc = KnowledgeEntity {
+            id: "doc-hyphen".to_string(),
+            title: "Canary Note".to_string(),
+            source: SourceProvenance {
+                class: SourceClass::UserExplicit,
+                source_type: SourceType::General,
+                provider: "local".to_string(),
+                uri: None,
+                external_id: None,
+            },
+            sync: SyncMetadata {
+                strategy: SyncStrategy::UpsertFull,
+                last_synced_at: "2026-12-05T00:00:00Z".to_string(),
+                version_hash: "hash-hyphen".to_string(),
+            },
+            authority: 1.0,
+            tags: vec!["canary".to_string()],
+            author: None,
+            state: None,
+            created_at: 100,
+            content: "Marker phrase: purple-walrus-7731.".to_string(),
+        };
+
+        let domain_doc = KnowledgeEntity {
+            id: "doc-domain".to_string(),
+            title: "Hosting Note".to_string(),
+            source: SourceProvenance {
+                class: SourceClass::UserExplicit,
+                source_type: SourceType::General,
+                provider: "local".to_string(),
+                uri: None,
+                external_id: None,
+            },
+            sync: SyncMetadata {
+                strategy: SyncStrategy::UpsertFull,
+                last_synced_at: "2026-12-05T00:00:00Z".to_string(),
+                version_hash: "hash-domain".to_string(),
+            },
+            authority: 1.0,
+            tags: vec!["infra".to_string()],
+            author: None,
+            state: None,
+            created_at: 200,
+            content: "Deployment runs on fly.io edge regions.".to_string(),
+        };
+
+        store.upsert_index(&hyphen_doc).expect("upsert hyphen_doc");
+        store.upsert_index(&domain_doc).expect("upsert domain_doc");
+
+        let hyphen_hits = store
+            .search(Some("purple-walrus-7731"), &SearchFilters::default(), 10)
+            .expect("hyphenated query");
+        assert_eq!(hyphen_hits.len(), 1);
+        assert_eq!(hyphen_hits[0].id, "doc-hyphen");
+
+        let domain_hits = store
+            .search(Some("fly.io"), &SearchFilters::default(), 10)
+            .expect("dotted domain query");
+        assert_eq!(domain_hits.len(), 1);
+        assert_eq!(domain_hits[0].id, "doc-domain");
+
+        let (fallback_hits, _, fallback_used) = store
+            .search_timed_with_fallback(
+                Some("purple-walrus-7731 nonexistent_token"),
+                &SearchFilters::default(),
+                10,
+            )
+            .expect("hyphenated fallback query");
+        assert!(fallback_used);
+        assert_eq!(fallback_hits.len(), 1);
+        assert_eq!(fallback_hits[0].id, "doc-hyphen");
+
+        store
+            .search(Some("-"), &SearchFilters::default(), 10)
+            .expect("standalone hyphen query");
+        store
+            .search(Some("--"), &SearchFilters::default(), 10)
+            .expect("double hyphen query");
+
+        let edge_hits = store
+            .search(Some("-purple--walrus-"), &SearchFilters::default(), 10)
+            .expect("edge hyphen query");
+        assert_eq!(edge_hits.len(), 1);
+        assert_eq!(edge_hits[0].id, "doc-hyphen");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }
