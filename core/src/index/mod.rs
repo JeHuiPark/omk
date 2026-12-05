@@ -568,8 +568,17 @@ impl SqliteFtsIndexStore {
         out
     }
 
-    /// Normalizes a user/agent search string into a safe FTS5 `MATCH` expression supporting `AND` / `OR`
-    /// and treating hyphens (`-`) as token separators (`REQ-SEARCH-001`, `REQ-PERF-007`).
+    fn format_fts_term(cleaned: &str) -> String {
+        if cleaned.chars().count() >= 2 {
+            format!("\"{}\"*", cleaned)
+        } else {
+            format!("\"{}\"", cleaned)
+        }
+    }
+
+    /// Normalizes a user/agent search string into a safe FTS5 `MATCH` expression supporting `AND` / `OR`,
+    /// splitting hyphens (`-`) as token separators, and emitting prefix terms (`"tok"*`) for sub-tokens
+    /// of at least 2 Unicode characters (`REQ-SEARCH-001`, `REQ-PERF-007`).
     pub fn build_fts_query(raw: &str) -> Option<String> {
         let mut out_parts: Vec<String> = Vec::new();
         let mut prev_was_op = true;
@@ -594,7 +603,7 @@ impl SqliteFtsIndexStore {
                         out_parts.push("AND".to_string());
                     }
                 }
-                out_parts.push(format!("\"{}\"", cleaned));
+                out_parts.push(Self::format_fts_term(&cleaned));
                 prev_was_op = false;
             }
         }
@@ -609,7 +618,8 @@ impl SqliteFtsIndexStore {
     }
 
     /// Builds a 2nd-stage `OR` FTS5 query when the input has $\ge 2$ keywords and no explicit
-    /// `AND` / `OR` operators, treating hyphens (`-`) as token separators (`REQ-PERF-004`, `REQ-PERF-007`, `MET-STATIC-08`).
+    /// `AND` / `OR` operators, splitting hyphens (`-`) as token separators and emitting prefix terms
+    /// (`"tok"*`) for sub-tokens of at least 2 Unicode characters (`REQ-PERF-004`, `REQ-PERF-007`, `MET-STATIC-08`).
     pub fn build_fts_or_fallback_query(raw: &str) -> Option<String> {
         let mut cleaned_tokens = Vec::new();
         for tok in raw.split_whitespace() {
@@ -622,7 +632,7 @@ impl SqliteFtsIndexStore {
                     .filter(|c| !matches!(c, '"' | '\'' | '(' | ')' | '*' | ':' | '^'))
                     .collect();
                 if !cleaned.is_empty() {
-                    cleaned_tokens.push(format!("\"{}\"", cleaned));
+                    cleaned_tokens.push(Self::format_fts_term(&cleaned));
                 }
             }
         }
@@ -1397,36 +1407,36 @@ mod tests {
     fn test_hyphen_token_separator_queries() {
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("purple-walrus-7731").as_deref(),
-            Some("\"purple\" AND \"walrus\" AND \"7731\"")
+            Some("\"purple\"* AND \"walrus\"* AND \"7731\"*")
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("fly.io").as_deref(),
-            Some("\"fly.io\"")
+            Some("\"fly.io\"*")
         );
         assert_eq!(SqliteFtsIndexStore::build_fts_query("-"), None);
         assert_eq!(SqliteFtsIndexStore::build_fts_query("--"), None);
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("-foo-").as_deref(),
-            Some("\"foo\"")
+            Some("\"foo\"*")
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("foo--bar").as_deref(),
-            Some("\"foo\" AND \"bar\"")
+            Some("\"foo\"* AND \"bar\"*")
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("foo AND -").as_deref(),
-            Some("\"foo\"")
+            Some("\"foo\"*")
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_query("read-or-write").as_deref(),
-            Some("\"read\" AND \"or\" AND \"write\"")
+            Some("\"read\"* AND \"or\"* AND \"write\"*")
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_or_fallback_query(
                 "purple-walrus-7731 nonexistent_token"
             )
             .as_deref(),
-            Some("\"purple\" OR \"walrus\" OR \"7731\" OR \"nonexistent_token\"")
+            Some("\"purple\"* OR \"walrus\"* OR \"7731\"* OR \"nonexistent_token\"*")
         );
         assert_eq!(SqliteFtsIndexStore::build_fts_or_fallback_query("-"), None);
         assert_eq!(SqliteFtsIndexStore::build_fts_or_fallback_query("--"), None);
@@ -1436,7 +1446,7 @@ mod tests {
         );
         assert_eq!(
             SqliteFtsIndexStore::build_fts_or_fallback_query("read-or-write").as_deref(),
-            Some("\"read\" OR \"or\" OR \"write\"")
+            Some("\"read\"* OR \"or\"* OR \"write\"*")
         );
 
         let db_path = std::env::temp_dir().join(format!(
@@ -1530,6 +1540,194 @@ mod tests {
             .expect("edge hyphen query");
         assert_eq!(edge_hits.len(), 1);
         assert_eq!(edge_hits[0].id, "doc-hyphen");
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn test_prefix_query_formatting() {
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("PostgreSQL").as_deref(),
+            Some("\"PostgreSQL\"*")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("정수").as_deref(),
+            Some("\"정수\"*")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("a").as_deref(),
+            Some("\"a\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("앱").as_deref(),
+            Some("\"앱\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_query("a-db-앱").as_deref(),
+            Some("\"a\" AND \"db\"* AND \"앱\"")
+        );
+        assert_eq!(
+            SqliteFtsIndexStore::build_fts_or_fallback_query("a-db-앱").as_deref(),
+            Some("\"a\" OR \"db\"* OR \"앱\"")
+        );
+    }
+
+    #[test]
+    fn test_korean_prefix_recall_and_short_token_guard() {
+
+        let db_path = std::env::temp_dir().join(format!(
+            "omk_idx_korean_prefix_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        let store = SqliteFtsIndexStore::new(&db_path).expect("init sqlite store");
+
+        let mk_doc = |id: &str, title: &str, content: &str, created_at: i64| KnowledgeEntity {
+            id: id.to_string(),
+            title: title.to_string(),
+            source: SourceProvenance {
+                class: SourceClass::UserExplicit,
+                source_type: SourceType::General,
+                provider: "local".to_string(),
+                uri: None,
+                external_id: None,
+            },
+            sync: SyncMetadata {
+                strategy: SyncStrategy::UpsertFull,
+                last_synced_at: "2026-12-05T00:00:00Z".to_string(),
+                version_hash: format!("hash-{}", id),
+            },
+            authority: 1.0,
+            tags: vec!["notes".to_string()],
+            author: None,
+            state: None,
+            created_at,
+            content: content.to_string(),
+        };
+
+        let docs = [
+            mk_doc(
+                "doc-pg",
+                "Ledger Decision",
+                "가계부 앱 DB는 PostgreSQL로 변경",
+                100,
+            ),
+            mk_doc(
+                "doc-pi",
+                "Home Server",
+                "집 라즈베리파이에 직접 배포",
+                200,
+            ),
+            mk_doc(
+                "doc-int",
+                "Money Schema",
+                "금액은 정수로 저장",
+                300,
+            ),
+            mk_doc(
+                "doc-noise",
+                "System Design",
+                "architecture and daemon notes without single-letter words",
+                400,
+            ),
+            mk_doc(
+                "doc-bare-app",
+                "Mobile Note",
+                "가계부 앱 DB 구성과 금액 및 도커 운영",
+                500,
+            ),
+            mk_doc(
+                "doc-two-char-particle",
+                "Infra Note",
+                "db는 로컬에서 실행하고 금액을 검증하며 도커로 패키징한다",
+                600,
+            ),
+            mk_doc(
+                "doc-hyphen-ko",
+                "Release Marker",
+                "배포 태그를 blue-falcon-9920으로 고정",
+                700,
+            ),
+        ];
+
+        for doc in &docs {
+            store.upsert_index(doc).expect("upsert doc");
+        }
+
+        for q in ["PostgreSQL", "postgres"] {
+            let hits = store
+                .search(Some(q), &SearchFilters::default(), 10)
+                .expect("search postgresql");
+            assert_eq!(hits.len(), 1, "query '{}' should match doc-pg", q);
+            assert_eq!(hits[0].id, "doc-pg");
+        }
+
+        for q in ["라즈베리파이", "라즈베리"] {
+            let hits = store
+                .search(Some(q), &SearchFilters::default(), 10)
+                .expect("search raspberry pi");
+            assert_eq!(hits.len(), 1, "query '{}' should match doc-pi", q);
+            assert_eq!(hits[0].id, "doc-pi");
+        }
+
+        let int_hits = store
+            .search(Some("정수"), &SearchFilters::default(), 10)
+            .expect("search integer");
+        assert_eq!(int_hits.len(), 1);
+        assert_eq!(int_hits[0].id, "doc-int");
+
+        for q in ["a", "d"] {
+            let hits = store
+                .search(Some(q), &SearchFilters::default(), 10)
+                .expect("search single ascii char");
+            assert_eq!(
+                hits.len(),
+                0,
+                "1-char query '{}' must not prefix-match longer words",
+                q
+            );
+        }
+        let app_hits = store
+            .search(Some("앱"), &SearchFilters::default(), 10)
+            .expect("search standalone single korean char");
+        let app_ids: Vec<&str> = app_hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(app_ids.contains(&"doc-pg"));
+        assert!(app_ids.contains(&"doc-bare-app"));
+
+        for q in ["db", "금액", "도커"] {
+            let hits = store
+                .search(Some(q), &SearchFilters::default(), 10)
+                .expect("search 2-char token");
+            let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+            assert!(
+                ids.contains(&"doc-bare-app"),
+                "2-char query '{}' should match bare form",
+                q
+            );
+            assert!(
+                ids.contains(&"doc-two-char-particle"),
+                "2-char query '{}' should match particle-suffixed form",
+                q
+            );
+        }
+
+        let (hyphen_ko_hits, _, fallback_used) = store
+            .search_timed_with_fallback(
+                Some("blue-falcon-9920"),
+                &SearchFilters::default(),
+                10,
+            )
+            .expect("search hyphenated token with korean particle");
+        assert!(
+            !fallback_used,
+            "blue-falcon-9920 should match in 1st-stage AND without OR fallback"
+        );
+        assert_eq!(hyphen_ko_hits.len(), 1);
+        assert_eq!(hyphen_ko_hits[0].id, "doc-hyphen-ko");
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
