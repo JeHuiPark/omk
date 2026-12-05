@@ -837,7 +837,7 @@ fn test_perf_static_invariants_persistent_connection_and_incremental_reconcile()
 }
 
 #[test]
-fn test_cli_omk_bench_verifies_all_8_static_invariants() {
+fn test_cli_omk_bench_verifies_all_9_static_invariants() {
     let bin = env!("CARGO_BIN_EXE_omk");
     let bench_out = Command::new(bin)
         .args(["bench", "--docs", "300", "--turns", "10", "--json"])
@@ -861,12 +861,17 @@ fn test_cli_omk_bench_verifies_all_8_static_invariants() {
         .get("static_invariants")
         .and_then(JsonValue::as_array)
         .expect("static_invariants array");
-    assert_eq!(invariants.len(), 8);
+    assert_eq!(invariants.len(), 9);
+    let mut saw_met_09 = false;
     for inv in invariants {
         let id = inv.get("id").and_then(JsonValue::as_str).unwrap_or("?");
         let passed = inv.get("passed").and_then(JsonValue::as_bool).unwrap_or(false);
         assert!(passed, "Static invariant {} failed in omk bench", id);
+        if id == "MET-STATIC-09" {
+            saw_met_09 = true;
+        }
     }
+    assert!(saw_met_09, "MET-STATIC-09 must be present in static_invariants");
 
     // Verify safety guard rejects excessive --docs above BENCH_MAX_DOCS (100,000)
     let excessive_out = Command::new(bin)

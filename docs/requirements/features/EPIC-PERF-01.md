@@ -111,6 +111,7 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
 | **`MET-STATIC-06`** | **검색 시 SQLite 핸들 재오픈 횟수**<br>(`search_sqlite_open_count`) | $Q$회의 연속 `search_knowledge` 실행 시 호출되는 `sqlite3_open()` 시스템 콜 횟수 | $Q$ 회<br>($O(Q)$) | **워커/스레드당 최대 $1$회 ($O(1)$)**<br>*(캐시된 Reader 커넥션 풀 또는 Thread-local 커넥션 재사용; 2번째 검색부터 `sqlite3_open == 0`)* | $Q=100$회 연속 검색 시 총 `sqlite3_open` 호출 횟수 `<= PoolSize` (단일 스레드 시 `== 1`) 단언 |
 | **`MET-STATIC-07`** | **검색 후처리 JSON 파싱 복잡도 및 필터 정확도**<br>(`search_post_filter_json_parses`) | $N$개 문서 중 필터 조건(`source_class`, `source_type`, `min_authority`, `tags`)과 일치하는 문서가 전체의 하위 1%에 위치할 때의 검색 회수율(Recall) 및 불필요한 탈락 행 JSON 파싱 수 | 상위 `limit * 4`행만 검사 후 탈락 시 **Recall $0\%$** (False Zero-Hit) | **SQL `WHERE` 절 선행 필터링으로 Recall $100\%$ 보장** 및 비매칭 행에 대한 Rust JSON 파싱 **$0$회** | $N=1,000$ 문서 중 권위가 낮은 5개만 특정 태그를 가질 때 태그 필터 검색 시 5건 모두 정확히 반환됨을 단언 |
 | **`MET-STATIC-08`** | **다중 키워드 부분 일치 회수율 (Fallback Recall)**<br>(`multi_token_fallback_hit_rate`) | 문서에 $W$개 키워드 중 $W-1$개만 포함되어 있을 때($W \ge 2$, 명시적 불리언 연산자 없음), `search_knowledge`의 반환 결과 수 | $0$ 건<br>(`zero_hit: true`, strict `AND` 실패) | **$\ge 1$ 건 (`zero_hit: false`)**<br>*(1차 `AND` 결과 0건 시 자동으로 2차 `OR` + BM25 랭킹 폴백 쿼리 실행)* | 3개 키워드 중 2개만 포함된 문서에 대해 기본 검색 시 매칭 결과 반환 및 `fallback_used == true` 단언 |
+| **`MET-STATIC-09`** | **한국어 조사·하이픈 본문 질의 회수율 (Korean Particle & Hyphen Body Recall)**<br>(`korean_particle_hyphen_recall`) | 제목·태그에 등장하지 않고 본문에만 한국어 조사 결합 단어(`PostgreSQL로`, `라즈베리파이에`)와 하이픈 포함 토큰(`purple-walrus-7731`)이 존재할 때, 조사 없는 단독 단어 및 하이픈 포함 원문 질의 3건의 대상 문서 적중 수 | $0/3$ 건<br>(조사 결합 본문 미매칭·하이픈 제거로 인한 누락) | **`matched == 3/3` ($0$ False Negatives)**<br>*(본문 전용 한국어 조사 결합어·하이픈 토큰 100% 회수, 1글자 노이즈 방어 유지)* | 전용 시드 문서(`bench-doc-00001`) 본문에 한국어 조사 결합어·하이픈 토큰 주입 후 3건 질의(`PostgreSQL`, `라즈베리파이`, `purple-walrus-7731`) 모두 대상 문서 적중 단언 (`omk bench` & CI Gate 3) |
 
 #### 2.3.2 계층 B: 가상 워크로드 재현 벤치마크 SLA 지표 (Synthetic Benchmark SLAs)
 1년 차 누적 워크로드(**문서 $N = 3,000$개, 평균 크기 $4.5\text{ KB}$, 하루 80 사용자 턴 = 120 도구 호출 시뮬레이션**)를 로컬 환경에서 실행했을 때 충족해야 하는 동적 지연 시간 상한(SLA)입니다.
@@ -202,10 +203,10 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
   - `LocalMarkdownDocumentStore::put_document_timed`는 기본적으로 원자적 `.tmp` 쓰기 + `sync_all()`(`fsync`) + `rename`을 수행하여 데이터 무결성을 보장하되, 합성 벤치마크나 대량 테스트 시 디스크 플래터/SSD 하드웨어 지연과 순수 소프트웨어 파이프라인 지연을 분리 측정할 수 있도록 설정(`sync_policy`) 주입을 지원해야 한다.
 
 ### 3.6 REQ-PERF-006: 정적/동적 성능 검증 CLI (`omk bench`) 및 불변식 자동화 테스트
-- **3.6.1 Description and Priority:** 매우 높은 우선순위 (필수 조건 달성 수단). 정의된 정적 복잡도 지표(`MET-STATIC-01` ~ `08`)와 가상 조건 워크로드 SLA(주 5일, 일 8시간, 시간당 10턴, 1년 누적 문서)를 누구든 단일 명령어와 테스트로 재현·검증할 수 있도록 합니다.
+- **3.6.1 Description and Priority:** 매우 높은 우선순위 (필수 조건 달성 수단). 정의된 정적 복잡도 지표(`MET-STATIC-01` ~ `09`)와 가상 조건 워크로드 SLA(주 5일, 일 8시간, 시간당 10턴, 1년 누적 문서)를 누구든 단일 명령어와 테스트로 재현·검증할 수 있도록 합니다.
 - **3.6.2 Stimulus/Response Sequences:**
   - *Stimulus 1:* 개발자 또는 CI 파이프라인이 `cargo test`를 실행함.
-  - *Response 1:* 테스트 스위트는 시간(ms)에 의존하지 않고 내부 계측 카운터(`uds_connect_count`, `sqlite_open_count`, `markdown_parse_count`, `sqlite_tx_count`, `fallback_used` 등)를 검사하여 `MET-STATIC-01` ~ `MET-STATIC-08` 불변식이 100% 충족됨을 결정론적으로 검증함.
+  - *Response 1:* 테스트 스위트는 시간(ms)에 의존하지 않고 내부 계측 카운터(`uds_connect_count`, `sqlite_open_count`, `markdown_parse_count`, `sqlite_tx_count`, `fallback_used` 등)와 결정론적 회수율 검증을 검사하여 `MET-STATIC-01` ~ `MET-STATIC-09` 불변식이 100% 충족됨을 결정론적으로 검증함.
   - *Stimulus 2:* 사용자가 `omk bench [--docs <N>] [--turns <T>] [--json]`을 실행함 (기본값: `--docs 3000 --turns 80`, 즉 1년 차 누적 금고에서 하루 8시간 업무량 시뮬레이션).
   - *Response 2:* 격리된 임시 Vault에 $N$개의 합성 마크다운 문서를 시드(Seed)한 후, 증분 `reconcile` 검증과 $T$번의 사용자 턴(턴당 검색/읽기/쓰기 혼합 1.5회 = 총 $1.5 \times T$회 RPC)을 시뮬레이션하고, **정적 불변식 통과 여부(PASS/FAIL)**와 **도구별 P50/P95/P99 지연 시간 및 SLA 달성 여부**를 출력함.
 - **3.6.3 Functional Requirements:**
@@ -227,6 +228,7 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
          - `MET-STATIC-05` (Batched Reconcile Transaction: `tx_commits == 1` for $N$ docs) : `PASS / FAIL`
          - `MET-STATIC-06` (SQLite Reader Connection Reuse: `sqlite_opens == 1` across $Q$ searches) : `PASS / FAIL`
          - `MET-STATIC-07` & `08` (Filter Pushdown & Multi-token `OR` Fallback Recall: `zero_hit_rate == 0%` on partial-match workload) : `PASS / FAIL`
+         - `MET-STATIC-09` (Korean Particle & Hyphen Body Recall: `matched == 3/3` on body-only Korean particle terms & hyphenated token) : `PASS / FAIL`
       2. **Synthetic Workload Latency SLAs ($N$ docs, $T$ turns = $1.5T$ RPC calls):**
          - `search_knowledge`, `read_knowledge`, `upsert_knowledge`, `incremental_reconcile` 각각의 `Count`, `P50`, `P95`, `P99`, `Max` (`ms`) 및 하루 80턴 총 소요 시간(`total_workload_ms`)과 SLA 통과 여부를 출력해야 한다.
 
@@ -242,7 +244,7 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
   - **한국어 조사·어미 결합 본문 단어 매칭 (#9):** 질의 단어는 동일한 단어 뒤에 한국어 조사 또는 어미가 붙은 본문 단어와 매칭되어야 한다. 예를 들어 `PostgreSQL` 질의는 `"PostgreSQL로"`를, `라즈베리파이` 질의는 `"라즈베리파이에"`를 찾아야 한다.
   - **단음절·2음절 단어 매칭 유지:** 1~2글자 길이의 짧은 단어(예: `db`, `앱`, `금액`)는 현재와 동일하게 정상 매칭되어야 한다.
   - **문서 ID의 전문 색인 제외 유지:** 문서 ID는 전문(Full-text) 색인 대상에서 계속 제외하며(`id UNINDEXED`), ID 기반 단건 조회는 `read_knowledge`의 책임임을 명시하여 향후 잘못된 수정(ID를 전문 색인에 편입하는 등)을 방지한다.
-  - **정적 불변식 및 지연 시간 예산 유지:** [`MET-STATIC-07`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 및 [`MET-STATIC-08`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 불변식이 그대로 유지되어야 하며, 문서 수 $N = 3,000$ 기준 `search_knowledge` P95 지연 시간은 [§4.2](#42-scalability-장기-축적-확장성)의 기존 예산인 $4.0\text{ ms}$ 이내를 유지해야 한다.
+  - **정적 불변식 및 지연 시간 예산 유지:** [`MET-STATIC-07`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 및 [`MET-STATIC-08`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics) 불변식이 그대로 유지되어야 하며, 본 요구사항의 회귀 방지는 [`MET-STATIC-09`](#231-계층-a-정적결정론적-구조-복잡도-지표-static--invariant-complexity-metrics)으로 결정론적으로 검증하고, 문서 수 $N = 3,000$ 기준 `search_knowledge` P95 지연 시간은 [§4.2](#42-scalability-장기-축적-확장성)의 기존 예산인 $4.0\text{ ms}$ 이내를 유지해야 한다.
   - **매칭 방식 선정 보류 (Outcome-only Specification):** 본 요구사항은 매칭 구현 방식(접두어 질의 vs `trigram` 등)을 미리 고정하지 않으며, 구체적인 매칭 방식은 이슈 #9 해결 PR에 기록되는 후보 비교 실험 결과를 통해 결정한다.
 
 ---
@@ -250,7 +252,7 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
 ## 4. Quality Attributes (Non-Functional Requirements)
 
 ### 4.1 Determinism & Test Reproducibility (결정론적 재현성)
-- **Zero Flaky Performance Tests:** `cargo test`에 포함되는 모든 성능 검증 테스트는 CPU 클럭이나 디스크 부하에 따라 간헐적으로 실패(Flaky)하는 `elapsed < X ms` 방식에만 의존해서는 안 되며, 반드시 `MET-STATIC-01` ~ `MET-STATIC-08`의 **정적 카운터 불변식(Exact Counter Assertions)**을 1차 합격 기준으로 삼아야 한다.
+- **Zero Flaky Performance Tests:** `cargo test`에 포함되는 모든 성능 검증 테스트는 CPU 클럭이나 디스크 부하에 따라 간헐적으로 실패(Flaky)하는 `elapsed < X ms` 방식에만 의존해서는 안 되며, 반드시 `MET-STATIC-01` ~ `MET-STATIC-09`의 **정적 카운터 및 회수율 불변식(Exact Counter & Recall Assertions)**을 1차 합격 기준으로 삼아야 한다.
 
 ### 4.2 Scalability (장기 축적 확장성)
 - **Sub-Linear / Constant Startup & Search Scaling:** 로컬 금고의 문서 수 $N$이 1개월 차($250$개)에서 1년 차($3,000 \sim 5,000$개)로 **20배** 증가하더라도:
@@ -273,5 +275,5 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
 | **`REQ-PERF-003`** | SQLite Reader 커넥션 풀링 및 SQL 필터 푸시다운 | `DEF-OBS-05` | `MET-STATIC-06`<br>`MET-STATIC-07` | `core/src/index/mod.rs` | Unit Test ($Q=100$ 검색 시 `open_count == 1`, 하위 권위 문서 태그 필터링 Recall 100% 검증) |
 | **`REQ-PERF-004`** | 다중 키워드 2단계 자동 `OR` 폴백 검색 (Adaptive FTS5 Recall) | `DEF-OBS-06` | `MET-STATIC-08` | `core/src/index/mod.rs`<br>`core/src/search/mod.rs`<br>`core/src/domain/mod.rs` | Unit Test (다중 키워드 부분 일치 시 `OR` 폴백 적중 검증) |
 | **`REQ-PERF-005`** | 쓰기 파이프라인(`upsert_knowledge`) I/O 및 직렬화 최적화 | `DEF-OBS-04`<br>`DEF-OBS-05` | `MET-STATIC-05` | `core/src/search/mod.rs`<br>`core/src/vault/mod.rs`<br>`core/src/index/mod.rs` | Unit Test (중복 해시 Upsert 시 불필요한 인덱스 재작성 생략 및 파이프라인 타이밍 검증) |
-| **`REQ-PERF-006`** | 정적/동적 성능 검증 CLI (`omk bench`) 및 불변식 자동화 테스트 | 전 구간 (`DEF-OBS-01` ~ `06`) | `MET-STATIC-01` ~ `08` 전체 | `skill/src/main.rs`<br>`skill/src/daemon/mod.rs`<br>`core/src/index/mod.rs`<br>`core/src/vault/mod.rs` | CLI Integration Test (`omk bench --docs 300 --turns 10 --json` 실행 시 모든 Static Invariants `PASS` 검증) |
-| **`REQ-PERF-007`** | 질의 정규화 규칙 (하이픈, 한국어 조사) | 도그푸딩 발견 결함 (`#9`, `#10`) | `MET-STATIC-07`<br>`MET-STATIC-08` | `core/src/index/mod.rs` | Unit Test (하이픈 및 한국어 조사 결합 질의 매칭 검증) 및 `omk bench` 정적 불변식·P95 SLA 검증 |
+| **`REQ-PERF-006`** | 정적/동적 성능 검증 CLI (`omk bench`) 및 불변식 자동화 테스트 | 전 구간 (`DEF-OBS-01` ~ `06`, `#9`, `#10`) | `MET-STATIC-01` ~ `09` 전체 | `skill/src/main.rs`<br>`skill/src/daemon/mod.rs`<br>`core/src/index/mod.rs`<br>`core/src/vault/mod.rs` | CLI Integration Test (`omk bench --docs 300 --turns 10 --json` 실행 시 모든 Static Invariants `PASS` 검증) |
+| **`REQ-PERF-007`** | 질의 정규화 규칙 (하이픈, 한국어 조사) | 도그푸딩 발견 결함 (`#9`, `#10`) | `MET-STATIC-07`<br>`MET-STATIC-08`<br>`MET-STATIC-09` | `core/src/index/mod.rs`<br>`skill/src/daemon/mod.rs` | Unit Test (하이픈 및 한국어 조사 결합 질의 매칭 검증) 및 `omk bench` `MET-STATIC-09`·P95 SLA 검증 (CI Gate 3) |
