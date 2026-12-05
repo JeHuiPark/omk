@@ -1803,7 +1803,7 @@ impl Drop for TempBenchDirGuard {
     }
 }
 
-/// Result of a single deterministic static invariant check (`MET-STATIC-01` .. `MET-STATIC-08`).
+/// Result of a single deterministic static invariant check (`MET-STATIC-01` .. `MET-STATIC-09`).
 #[derive(Debug, Clone)]
 pub struct StaticInvariantCheck {
     /// Metric ID (e.g., `"MET-STATIC-01"`).
@@ -1827,9 +1827,9 @@ pub struct BenchmarkReport {
     pub simulated_turns: usize,
     /// Total RPC requests executed during the workload ($M$).
     pub total_rpc_calls: usize,
-    /// Deterministic static invariant checks (`MET-STATIC-01` .. `MET-STATIC-08`).
+    /// Deterministic static invariant checks (`MET-STATIC-01` .. `MET-STATIC-09`).
     pub static_invariants: Vec<StaticInvariantCheck>,
-    /// Whether all 8 static invariants passed.
+    /// Whether all 9 static invariants passed.
     pub all_invariants_passed: bool,
     /// Full index rebuild (`reconcile` over $N$ docs in 1 transaction) duration (`ms`).
     pub full_reconcile_ms: f64,
@@ -1847,7 +1847,7 @@ pub struct BenchmarkReport {
     pub total_workload_ms: f64,
 }
 
-/// Runs the isolated synthetic benchmark (`REQ-PERF-006`) verifying `MET-STATIC-01` .. `MET-STATIC-08`
+/// Runs the isolated synthetic benchmark (`REQ-PERF-006`) verifying `MET-STATIC-01` .. `MET-STATIC-09`
 /// and measuring persona workload SLAs ($N$ docs, $T$ user turns = $1.5 \times T$ RPC tool calls).
 ///
 /// # Errors
@@ -1917,6 +1917,7 @@ pub fn run_synthetic_benchmark(
         let (t1, t2, t3, t4) = topics[i % topics.len()];
         let is_rare = i < rare_tag_target;
         let is_fallback_target = i == 0;
+        let is_korean_hyphen_target = i == 1;
 
         let (s_class, s_type, auth) = if is_rare {
             (SourceClass::AgentInferred, SourceType::IssueTracker, 0.6)
@@ -1937,11 +1938,18 @@ pub fn run_synthetic_benchmark(
             format!("service_{:02} module_{:02}", i % 60, i % 30)
         };
 
+        // Body-only Korean particle terms & hyphenated token for MET-STATIC-09 (never in title/tags)
+        let korean_hyphen_body = if is_korean_hyphen_target {
+            "운영 환경: PostgreSQL로 전환, 집 라즈베리파이에 배포, 식별자 purple-walrus-7731.\n"
+        } else {
+            ""
+        };
+
         let id = format!("bench-doc-{:05}", i);
         let title = format!("System Specification {} ({} {})", i, t1, t2);
         let content = format!(
-            "# {}\nKeywords: {} {} {} {} {}\n{}",
-            title, t1, t2, t3, t4, extra_keywords, padding_paragraph
+            "# {}\nKeywords: {} {} {} {} {}\n{}{}",
+            title, t1, t2, t3, t4, extra_keywords, korean_hyphen_body, padding_paragraph
         );
         let vhash = KnowledgeEntity::compute_version_hash(&title, &content, &tags, None);
         let entity = KnowledgeEntity {
@@ -2055,6 +2063,38 @@ pub fn run_synthetic_benchmark(
         .unwrap_or(0);
     let met_08_pass = fallback_hits >= 1;
 
+    // 6b. Verify MET-STATIC-09 (Korean Particle & Hyphen Body Recall, REQ-PERF-007)
+    let met_09_queries = [
+        (4usize, "PostgreSQL"),
+        (5usize, "라즈베리파이"),
+        (6usize, "purple-walrus-7731"),
+    ];
+    let mut korean_hyphen_hits = 0usize;
+    for (req_id, query) in met_09_queries {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"search_knowledge","params":{{"query":"{}","limit":5}}}}"#,
+            req_id, query
+        );
+        let resp = proxy.forward_line(&req).unwrap_or_default();
+        let hit_target = JsonValue::parse(&resp)
+            .ok()
+            .and_then(|v| {
+                v.get("result")
+                    .and_then(|r| r.get("matches"))
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter().any(|m| {
+                            m.get("id").and_then(JsonValue::as_str) == Some("bench-doc-00001")
+                        })
+                    })
+            })
+            .unwrap_or(false);
+        if hit_target {
+            korean_hyphen_hits += 1;
+        }
+    }
+    let met_09_pass = korean_hyphen_hits == 3;
+
     // 7. Synthetic Daily Persona Workload (T turns = 1.5 * T tool RPC calls)
     let mut search_samples = Vec::new();
     let mut read_samples = Vec::new();
@@ -2117,7 +2157,7 @@ pub fn run_synthetic_benchmark(
         + read_samples.iter().sum::<f64>()
         + upsert_samples.iter().sum::<f64>();
     let total_rpc_calls =
-        3 + search_samples.len() + read_samples.len() + upsert_samples.len();
+        6 + search_samples.len() + read_samples.len() + upsert_samples.len();
 
     let proxy_connects = proxy.connect_count();
     let daemon_accepts = accepted_handle.load(Ordering::SeqCst);
@@ -2177,7 +2217,7 @@ pub fn run_synthetic_benchmark(
             observed: format!(
                 "sqlite3_opens={} (across {} searches)",
                 sqlite_opens,
-                search_samples.len() + 2
+                search_samples.len() + 5
             ),
             target: "sqlite3_opens <= 1 (O(1))".to_string(),
             passed: met_06_pass,
@@ -2195,6 +2235,13 @@ pub fn run_synthetic_benchmark(
             observed: format!("fallback_hits={} (zero_hit=false)", fallback_hits),
             target: "fallback_hits >= 1".to_string(),
             passed: met_08_pass,
+        },
+        StaticInvariantCheck {
+            id: "MET-STATIC-09".to_string(),
+            name: "Korean Particle & Hyphen Body Recall".to_string(),
+            observed: format!("matched={}/3 (body-only recall)", korean_hyphen_hits),
+            target: "matched == 3/3 (0 false negatives)".to_string(),
+            passed: met_09_pass,
         },
     ];
 

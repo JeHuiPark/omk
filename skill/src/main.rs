@@ -8,7 +8,7 @@
 //! - `omk stats [--vault <dir>] [--last <N>] [--slow-ms <ms>] [--reset] [--json]`:
 //!   Privacy-preserving performance and agent efficiency analytics (`REQ-OBS-005`).
 //! - `omk bench [--docs <N>] [--turns <T>] [--json]`:
-//!   Deterministic static invariant (`MET-STATIC-01` .. `08`) and synthetic persona workload benchmark (`REQ-PERF-006`).
+//!   Deterministic static invariant (`MET-STATIC-01` .. `09`) and synthetic persona workload benchmark (`REQ-PERF-006`).
 //! - `omk reconcile [--vault <dir>] [--json]`:
 //!   Runs Vault-Index reconciliation (`fsck`) and prints a summary report.
 //! - `omk stop [--vault <dir>] [--json]`:
@@ -446,7 +446,7 @@ COMMANDS:
   install     Auto-detect AI agent harnesses and provision SKILL.md + MCP config
   status      Inspect Local Vault, SQLite index, Vault Server, and harnesses
   stats       Analyze execution latency percentiles, stage bottlenecks, and search quality
-  bench       Verify deterministic static invariants (MET-STATIC-01..08) & synthetic workload SLAs
+  bench       Verify deterministic static invariants (MET-STATIC-01..09) & synthetic workload SLAs
   reconcile   Verify and repair Vault Markdown <-> SQLite FTS5 index consistency
   stop        Gracefully stop the running Vault Server (omk daemon) for the Vault
   mcp         Run the Session Proxy (Stdio MCP / JSON-RPC 2.0, used by AI agent harnesses)
@@ -1294,7 +1294,7 @@ fn run_bench_command(
     }
     if !report.all_invariants_passed {
         return Err(OmkError::InternalError(
-            "One or more static invariants (MET-STATIC-01..08) failed during benchmark".to_string(),
+            "One or more static invariants (MET-STATIC-01..09) failed during benchmark".to_string(),
         ));
     }
     Ok(())
@@ -1403,13 +1403,13 @@ fn format_bench_human(report: &BenchmarkReport) -> String {
     out.push_str(&format!(
         "  Invariant Status  : {}\n\n",
         if report.all_invariants_passed {
-            "ALL 8 STATIC INVARIANTS PASSED (100% Deterministic)"
+            "ALL 9 STATIC INVARIANTS PASSED (100% Deterministic)"
         } else {
             "FAILED (See invariant details below)"
         }
     ));
 
-    out.push_str("[1. Static / Deterministic Complexity Invariants (MET-STATIC-01 .. 08)]\n");
+    out.push_str("[1. Static / Deterministic Complexity Invariants (MET-STATIC-01 .. 09)]\n");
     for c in &report.static_invariants {
         let badge = if c.passed { "PASS" } else { "FAIL" };
         out.push_str(&format!(
