@@ -2,6 +2,7 @@
 name = "omk"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Standalone local knowledge vault skill with MCP Vault Server and Session Proxy for AI agents"
 
