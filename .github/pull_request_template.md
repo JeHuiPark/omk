@@ -22,7 +22,7 @@
 ### 2. Documentation & Governance ([`CONSTITUTION.md`](CONSTITUTION.md) §2–§4)
 - [ ] **Update First (SSOT):** Single source of truth documents ([`docs/requirements/index.md`](docs/requirements/index.md), relevant `EPIC-*` specs, [`docs/architecture.md`](docs/architecture.md)) were updated before code changes.
 - [ ] **Knowledge Map:** If a new rule or guide document was added, its path and one-line summary were registered in [`AGENTS.md`](AGENTS.md). *(if applicable)*
-- [ ] **Zero External Dependencies:** No third-party crates were added to `core/Cargo.toml` or `skill/Cargo.toml`, and `skill` depends only on local `omk-core`. *(If an exception was approved, document the trade-offs below.)*
+- [ ] **Minimal External Dependencies ([`CONSTITUTION.md`](CONSTITUTION.md) §2):** Only CI-allowlisted, tech-lead-approved crates are declared in `core/Cargo.toml`, `skill` depends only on local `omk-core`, and `Cargo.lock` is in sync. *(Document trade-offs below if proposing a new dependency.)*
 
 ### 3. Quality & Verification ([`docs/coding_conventions.md`](docs/coding_conventions.md), [`EPIC-PERF-01`](docs/requirements/features/EPIC-PERF-01.md))
 - [ ] **Zero Warnings & Tests:** `RUSTFLAGS="-D warnings" cargo test --workspace` passes with 0 compiler warnings and all unit/integration tests green.

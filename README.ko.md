@@ -6,7 +6,7 @@ AI 에이전트를 위한 독립형 로컬 지식 금고(Standalone Local Knowle
 
 ## 개요
 
-`omk`는 AI 에이전트가 대화가 바뀌어도 로컬 지식을 저장, 검색, 재사용할 수 있게 돕습니다(**Proactive Grounding**). 외부 서드파티 패키지 의존성 없이 순수 Rust 표준 라이브러리와 OS 기본 `libsqlite3` 라이브러리만 링크해 단일 독립 바이너리로 빌드합니다. 사람이 직접 읽고 편집할 수 있는 Markdown 파일(단일 진실 공급원, SSOT)과 SQLite FTS5 검색 인덱스를 함께 사용합니다.
+`omk`는 AI 에이전트가 대화가 바뀌어도 로컬 지식을 저장, 검색, 재사용할 수 있게 돕습니다(**Proactive Grounding**). 외부 의존성을 최소화한 순수 Rust 구현과 OS 기본 `libsqlite3` 라이브러리만 링크해 단일 독립 바이너리로 빌드합니다. 사람이 직접 읽고 편집할 수 있는 Markdown 파일(단일 진실 공급원, SSOT)과 SQLite FTS5 검색 인덱스를 함께 사용합니다.
 
 ## 지원 플랫폼
 

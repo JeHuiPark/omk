@@ -49,7 +49,7 @@ Each commit message consists of a **header**, a **body**, and a **footer**.
    - Set the **PR title** to a valid Conventional Commits header (`<type>[optional scope]: <Capitalized description>` without a trailing period).
    - Include traceability references (`Refs: EPIC-... / REQ-...` or `Closes #...`) in the PR description or commits whenever changing `core/` or `skill/`.
 4. Pass all 3 CI Merge Gates in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
-   - **Gate 1:** Zero third-party dependencies, Knowledge Map & SSOT link integrity, branch naming, PR title, traceability, and Version SSOT + release governance script tests (Gate 1.4).
+   - **Gate 1:** Minimal approved external dependencies allowlist (`CONSTITUTION.md` §2), Knowledge Map & SSOT link integrity, branch naming, PR title, traceability, and Version SSOT + release governance script tests (Gate 1.4).
    - **Gate 2:** Zero compiler warnings and full workspace tests (`RUSTFLAGS="-D warnings" cargo test --workspace`).
    - **Gate 3:** Deterministic static invariants verification (`omk bench --docs 500 --turns 20 --json`).
 5. **Squash and merge only:** Merge into `main` exclusively via **Squash and merge** so `main` stays linear with one clean commit per PR, using the Conventional Commits PR title as the commit header and preserving traceability footers in the commit body.
