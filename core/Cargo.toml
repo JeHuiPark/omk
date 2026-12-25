@@ -11,3 +11,4 @@ name = "omk_core"
 path = "src/lib.rs"
 
 [dependencies]
+yaml-rust2 = { version = "0.11", default-features = false }

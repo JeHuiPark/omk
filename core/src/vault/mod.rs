@@ -8,6 +8,7 @@ use crate::domain::{
     KnowledgeEntity, OmkError, SourceClass, SourceProvenance, SourceType, SyncMetadata,
     SyncStrategy, VaultFileMetadata, VaultSyncPolicy,
 };
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::raw::c_int;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
+use yaml_rust2::{Yaml, YamlLoader};
 
 extern "C" {
     fn fsync(fd: c_int) -> c_int;
@@ -301,27 +303,24 @@ impl LocalMarkdownDocumentStore {
         out
     }
 
-    /// Parses a Markdown file with YAML Frontmatter back into a [`KnowledgeEntity`].
+    /// Parses a Markdown file with YAML 1.2 Frontmatter back into a [`KnowledgeEntity`] (`REQ-VAULT-001`, `REQ-VAULT-002`).
+    ///
+    /// Supports both LF (`\n`) and Windows CRLF (`\r\n`) line endings, inline flow sequences,
+    /// multi-line block sequences (e.g. `tags:\n  - ...`), and quoted YAML scalars containing
+    /// commas, colons, or escape sequences.
     ///
     /// # Errors
-    /// Returns [`OmkError::InternalError`] if the frontmatter is malformed.
+    /// Returns [`OmkError::InternalError`] if the frontmatter delimiters are missing or the YAML
+    /// block is malformed, or [`OmkError::InvalidParams`] if an enum field has an invalid value.
     pub fn parse_markdown(fallback_id: &str, raw: &str) -> Result<KnowledgeEntity, OmkError> {
-        let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let rest = normalized.strip_prefix("---\n").ok_or_else(|| {
-            OmkError::InternalError(format!(
-                "Document '{}' is missing opening YAML frontmatter delimiter '---'",
-                fallback_id
-            ))
-        })?;
-        let end_idx = rest.find("\n---\n").ok_or_else(|| {
-            OmkError::InternalError(format!(
-                "Document '{}' is missing closing YAML frontmatter delimiter '---'",
-                fallback_id
-            ))
-        })?;
+        let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let normalized: Cow<'_, str> = if without_bom.contains("\r\n") {
+            Cow::Owned(without_bom.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(without_bom)
+        };
 
-        let yaml_block = &rest[..end_idx];
-        let body_raw = &rest[end_idx + 5..];
+        let (yaml_block, body_raw) = split_yaml_frontmatter(fallback_id, normalized.as_ref())?;
         let content = body_raw.strip_suffix('\n').unwrap_or(body_raw).to_string();
 
         let mut id = fallback_id.to_string();
@@ -340,58 +339,100 @@ impl LocalMarkdownDocumentStore {
         let mut state = None;
         let mut created_at: i64 = 0;
 
-        let mut section = "";
-        for line in yaml_block.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let is_indented = line.starts_with(' ') || line.starts_with('\t');
-            if !is_indented {
-                if trimmed == "source:" {
-                    section = "source";
-                    continue;
-                } else if trimmed == "sync:" {
-                    section = "sync";
-                    continue;
-                } else if trimmed == "metrics:" {
-                    section = "metrics";
-                    continue;
-                } else {
-                    section = "";
-                }
-            }
+        if !yaml_block.trim().is_empty() {
+            let docs = YamlLoader::load_from_str(yaml_block).map_err(|e| {
+                OmkError::InternalError(format!(
+                    "Failed to parse YAML frontmatter for '{}': {}",
+                    fallback_id, e
+                ))
+            })?;
 
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim();
-                let val = unquote_yaml_str(v.trim());
-                match (section, key) {
-                    ("", "id") => id = val,
-                    ("", "title") => title = val,
-                    ("", "tags") => tags = parse_yaml_array(v.trim()),
-                    ("", "author") => author = Some(val),
-                    ("", "state") => state = Some(val),
-                    ("", "created_at") => {
-                        created_at = val.parse::<i64>().unwrap_or(0);
+            if let Some(root) = docs.first() {
+                match root {
+                    Yaml::Null => {}
+                    Yaml::Hash(_) => {
+                        if let Some(v) = yaml_lookup(root, "id").and_then(yaml_scalar_to_string) {
+                            id = v;
+                        }
+                        if let Some(v) = yaml_lookup(root, "title").and_then(yaml_scalar_to_string)
+                        {
+                            title = v;
+                        }
+                        if let Some(v) = yaml_lookup(root, "tags") {
+                            tags = yaml_to_tags(v);
+                        }
+                        if let Some(v) = yaml_lookup(root, "author").and_then(yaml_scalar_to_string)
+                        {
+                            author = Some(v);
+                        }
+                        if let Some(v) = yaml_lookup(root, "state").and_then(yaml_scalar_to_string)
+                        {
+                            state = Some(v);
+                        }
+                        if let Some(v) = yaml_lookup(root, "created_at").and_then(yaml_to_i64) {
+                            created_at = v;
+                        }
+
+                        if let Some(source_node) = yaml_lookup(root, "source") {
+                            if let Some(v) =
+                                yaml_lookup(source_node, "class").and_then(yaml_scalar_to_string)
+                            {
+                                source_class = SourceClass::from_str(&v)?;
+                            }
+                            if let Some(v) =
+                                yaml_lookup(source_node, "type").and_then(yaml_scalar_to_string)
+                            {
+                                source_type = SourceType::from_str(&v)?;
+                            }
+                            if let Some(v) =
+                                yaml_lookup(source_node, "provider").and_then(yaml_scalar_to_string)
+                            {
+                                provider = v;
+                            }
+                            if let Some(v) =
+                                yaml_lookup(source_node, "uri").and_then(yaml_scalar_to_string)
+                            {
+                                uri = Some(v);
+                            }
+                            if let Some(v) = yaml_lookup(source_node, "external_id")
+                                .and_then(yaml_scalar_to_string)
+                            {
+                                external_id = Some(v);
+                            }
+                        }
+
+                        if let Some(sync_node) = yaml_lookup(root, "sync") {
+                            if let Some(v) =
+                                yaml_lookup(sync_node, "strategy").and_then(yaml_scalar_to_string)
+                            {
+                                sync_strategy = Some(SyncStrategy::from_str(&v)?);
+                            }
+                            if let Some(v) = yaml_lookup(sync_node, "last_synced_at")
+                                .and_then(yaml_scalar_to_string)
+                            {
+                                last_synced_at = v;
+                            }
+                            if let Some(v) = yaml_lookup(sync_node, "version_hash")
+                                .and_then(yaml_scalar_to_string)
+                            {
+                                version_hash = v;
+                            }
+                        }
+
+                        if let Some(metrics_node) = yaml_lookup(root, "metrics") {
+                            if let Some(v) =
+                                yaml_lookup(metrics_node, "authority").and_then(yaml_to_f64)
+                            {
+                                authority = Some(v);
+                            }
+                        }
                     }
-                    ("source", "class") => {
-                        source_class = SourceClass::from_str(&val)?;
+                    _ => {
+                        return Err(OmkError::InternalError(format!(
+                            "YAML frontmatter for '{}' must be a key-value mapping",
+                            fallback_id
+                        )));
                     }
-                    ("source", "type") => {
-                        source_type = SourceType::from_str(&val)?;
-                    }
-                    ("source", "provider") => provider = val,
-                    ("source", "uri") => uri = Some(val),
-                    ("source", "external_id") => external_id = Some(val),
-                    ("sync", "strategy") => {
-                        sync_strategy = Some(SyncStrategy::from_str(&val)?);
-                    }
-                    ("sync", "last_synced_at") => last_synced_at = val,
-                    ("sync", "version_hash") => version_hash = val,
-                    ("metrics", "authority") => {
-                        authority = val.parse::<f64>().ok();
-                    }
-                    _ => {}
                 }
             }
         }
@@ -664,49 +705,83 @@ fn escape_yaml_str(s: &str) -> String {
     out
 }
 
-fn unquote_yaml_str(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(esc) = chars.next() {
-                    match esc {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        other => out.push(other),
-                    }
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
+fn split_yaml_frontmatter<'a>(
+    fallback_id: &str,
+    normalized: &'a str,
+) -> Result<(&'a str, &'a str), OmkError> {
+    let rest = normalized.strip_prefix("---\n").ok_or_else(|| {
+        OmkError::InternalError(format!(
+            "Document '{}' is missing opening YAML frontmatter delimiter '---'",
+            fallback_id
+        ))
+    })?;
+    if let Some(after_empty) = rest.strip_prefix("---\n") {
+        return Ok(("", after_empty));
+    }
+    if rest == "---" {
+        return Ok(("", ""));
+    }
+    if let Some(end_idx) = rest.find("\n---\n") {
+        return Ok((&rest[..end_idx], &rest[end_idx + 5..]));
+    }
+    if let Some(yaml_only) = rest.strip_suffix("\n---") {
+        return Ok((yaml_only, ""));
+    }
+    Err(OmkError::InternalError(format!(
+        "Document '{}' is missing closing YAML frontmatter delimiter '---'",
+        fallback_id
+    )))
+}
+
+fn yaml_lookup<'a>(node: &'a Yaml, key: &str) -> Option<&'a Yaml> {
+    let Yaml::Hash(map) = node else {
+        return None;
+    };
+    map.get(&Yaml::String(key.to_string()))
+        .filter(|v| !matches!(v, Yaml::BadValue | Yaml::Null))
+}
+
+fn yaml_scalar_to_string(node: &Yaml) -> Option<String> {
+    match node {
+        Yaml::String(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Real(r) => Some(r.clone()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        Yaml::Null | Yaml::BadValue | Yaml::Array(_) | Yaml::Hash(_) | Yaml::Alias(_) => None,
     }
 }
 
-fn parse_yaml_array(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if inner.trim().is_empty() {
-        return Vec::new();
+fn yaml_to_f64(node: &Yaml) -> Option<f64> {
+    match node {
+        Yaml::Real(r) => r.parse::<f64>().ok().filter(|n| n.is_finite()),
+        Yaml::Integer(i) => Some(*i as f64),
+        Yaml::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
     }
-    inner
-        .split(',')
-        .map(|item| unquote_yaml_str(item.trim()))
-        .filter(|s| !s.is_empty())
-        .collect()
+}
+
+fn yaml_to_i64(node: &Yaml) -> Option<i64> {
+    match node {
+        Yaml::Integer(i) => Some(*i),
+        Yaml::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_to_tags(node: &Yaml) -> Vec<String> {
+    match node {
+        Yaml::Array(items) => items
+            .iter()
+            .filter_map(yaml_scalar_to_string)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        other => yaml_scalar_to_string(other)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -776,5 +851,103 @@ mod tests {
         assert_eq!(all[0], entity);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_yaml12_block_sequence_tags_quoted_commas_colons_and_crlf() {
+        // 1. Multi-line YAML block sequence tags with colons, commas, quotes, and integer scalars
+        let block_md = concat!(
+            "\u{feff}---\r\n",
+            "id: \"manual-edit-01\"\r\n",
+            "title: \"Manual Edit: Tag & CRLF Test\"\r\n",
+            "source:\r\n",
+            "  class: USER_EXPLICIT\r\n",
+            "  type: WIKI\r\n",
+            "  provider: local\r\n",
+            "metrics:\r\n",
+            "  authority: 1\r\n",
+            "tags:\r\n",
+            "  - architecture\r\n",
+            "  - \"a, b\"\r\n",
+            "  - \"status:open\"\r\n",
+            "  - \"설계 \\\"초안\\\"\"\r\n",
+            "  - 2026\r\n",
+            "created_at: 1752768900\r\n",
+            "---\r\n",
+            "Line 1\r\n",
+            "Line 2\r\n",
+        );
+
+        let doc = LocalMarkdownDocumentStore::parse_markdown("manual-edit-01", block_md)
+            .expect("parse YAML 1.2 block sequence with CRLF and BOM");
+        assert_eq!(doc.id, "manual-edit-01");
+        assert_eq!(doc.title, "Manual Edit: Tag & CRLF Test");
+        assert_eq!(doc.source.class, SourceClass::UserExplicit);
+        assert_eq!(doc.source.source_type, SourceType::Wiki);
+        assert!((doc.authority - 1.0).abs() < f64::EPSILON);
+        assert_eq!(
+            doc.tags,
+            vec![
+                "architecture",
+                "a, b",
+                "status:open",
+                "설계 \"초안\"",
+                "2026"
+            ]
+        );
+        assert_eq!(doc.created_at, 1_752_768_900);
+        assert_eq!(doc.content, "Line 1\nLine 2");
+
+        // 2. Inline flow sequence with commas inside quoted strings
+        let inline_md = concat!(
+            "---\n",
+            "id: \"inline-01\"\n",
+            "title: \"Inline Tags\"\n",
+            "tags: [\"a, b\", 'c:d', \"plain\"]\n",
+            "---\n",
+            "Body text.\n",
+        );
+        let inline_doc = LocalMarkdownDocumentStore::parse_markdown("inline-01", inline_md)
+            .expect("parse inline YAML flow sequence with quoted commas");
+        assert_eq!(inline_doc.tags, vec!["a, b", "c:d", "plain"]);
+
+        // 3. Round-trip tags containing commas, colons, and quotes through render_markdown -> parse_markdown
+        let rendered = LocalMarkdownDocumentStore::render_markdown(&doc);
+        let reparsed = LocalMarkdownDocumentStore::parse_markdown("manual-edit-01", &rendered)
+            .expect("reparse rendered markdown");
+        assert_eq!(reparsed, doc);
+    }
+
+    #[test]
+    fn test_yaml12_edge_cases_and_malformed_frontmatter() {
+        // Closing delimiter at EOF without trailing body
+        let eof_md = "---\ntitle: \"Meta Only\"\ntags:\n  - solo\n---";
+        let eof_doc = LocalMarkdownDocumentStore::parse_markdown("meta-only", eof_md)
+            .expect("parse frontmatter closing at EOF");
+        assert_eq!(eof_doc.title, "Meta Only");
+        assert_eq!(eof_doc.tags, vec!["solo"]);
+        assert_eq!(eof_doc.content, "");
+
+        // Empty frontmatter block
+        let empty_fm = "---\n---\nJust body.\n";
+        let empty_doc = LocalMarkdownDocumentStore::parse_markdown("empty-fm", empty_fm)
+            .expect("parse empty frontmatter");
+        assert_eq!(empty_doc.id, "empty-fm");
+        assert_eq!(empty_doc.tags, Vec::<String>::new());
+        assert_eq!(empty_doc.content, "Just body.");
+
+        // Malformed YAML syntax returns InternalError cleanly without panicking
+        let bad_yaml = "---\ntags: [unclosed\n---\nBody\n";
+        assert!(matches!(
+            LocalMarkdownDocumentStore::parse_markdown("bad-yaml", bad_yaml),
+            Err(OmkError::InternalError(_))
+        ));
+
+        // Non-mapping root YAML returns InternalError cleanly
+        let seq_root = "---\n- not-a-mapping\n---\nBody\n";
+        assert!(matches!(
+            LocalMarkdownDocumentStore::parse_markdown("seq-root", seq_root),
+            Err(OmkError::InternalError(_))
+        ));
     }
 }
