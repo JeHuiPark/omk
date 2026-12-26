@@ -161,7 +161,7 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
   - **파일 메타데이터(`mtime_ns`, `file_size`) 및 `version_hash` 스키마 승격 (`core/src/index/mod.rs`, `core/src/vault/mod.rs`):**
     - `knowledge_index` 테이블에 `version_hash TEXT`, `file_mtime_ns INTEGER`, `file_size INTEGER` 컬럼(또는 동등한 인덱스 컬럼)을 명시적으로 유지하여, `list_index_hashes()`가 매번 `metadata` JSON 문자열 전체를 파싱하지 않고 SQL 컬럼에서 즉시 조회하도록 해야 한다.
     - `DocumentStore`는 디렉터리 엔트리 스캔 시 파일 본문을 열지 않고 `(id, file_mtime_ns, file_size)` 목록만 초고속으로 반환하는 경량 메타데이터 스캔 인터페이스(`list_document_Metadata` 또는 동등 메서드)를 제공해야 한다.
-    - `reconcile` 수행 시 특정 문서의 `(file_mtime_ns, file_size)`가 인덱스에 기록된 값과 일치하고 `file_size > 0`인 경우, 해당 `.md` 파일의 디스크 본문 읽기(`read_to_string`) 및 `parse_markdown()`을 건너뛰어야 한다 (`MET-STATIC-04`). 메타데이터가 다르거나 인덱스에 없는 파일에 대해서만 본문을 읽고 `version_hash`를 대조하여 재인덱싱 여부를 결정한다.
+    - `reconcile` 수행 시 특정 문서의 `(file_mtime_ns, file_size)`가 인덱스에 기록된 값과 일치하고 `file_size > 0`인 경우, 해당 `.md` 파일의 디스크 본문 읽기(`read_to_string`) 및 `parse_markdown()`을 건너뛰어야 한다 (`MET-STATIC-04`). 메타데이터가 다르거나 인덱스에 없는 파일에 대해서만 본문을 읽고 `parse_markdown()`이 실제 콘텐츠·메타데이터에서 재계산한 `version_hash`를 인덱스와 대조하여, 해시가 달라진 수동 편집 파일은 FTS5까지 재인덱싱하고 내용 변경 없는 `touch` 파일은 `file_mtime_ns`/`file_size`만 갱신한다.
   - **단일 배치 트랜잭션 재인덱싱 (`MET-STATIC-05`):**
     - `reconcile` 중 $K$개의 문서를 재인덱싱하고 $D$개의 고아 인덱스를 삭제할 때, 문서마다 개별 `BEGIN IMMEDIATE ... COMMIT`을 호출하지 않고 `IndexStore::batch_reconcile(upserts, delete_ids)` (또는 동등한 배치 메서드)를 통해 **단 1회의 SQLite 트랜잭션**으로 일괄 커밋해야 한다 (`MET-STATIC-05`: $K > 0$일 때 트랜잭션 횟수 $= 1$).
 

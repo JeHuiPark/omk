@@ -204,27 +204,41 @@ pub struct KnowledgeEntity {
 }
 
 impl KnowledgeEntity {
-    /// Computes a deterministic 64-bit FNV-1a hex hash over the entity's metadata and content.
-    pub fn compute_version_hash(title: &str, content: &str, tags: &[String], state: Option<&str>) -> String {
+    /// Computes a deterministic 64-bit FNV-1a hex hash over the entity's metadata and content,
+    /// using explicit length prefixes and delimiters to avoid field/tag boundary collisions.
+    pub fn compute_version_hash(
+        title: &str,
+        content: &str,
+        tags: &[String],
+        state: Option<&str>,
+    ) -> String {
         let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in title.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        for byte in content.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        for tag in tags {
-            for byte in tag.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x100000001b3);
+        let update_bytes = |h: &mut u64, bytes: &[u8]| {
+            for byte in bytes {
+                *h ^= u64::from(*byte);
+                *h = h.wrapping_mul(0x100000001b3);
             }
+        };
+        let update_field = |h: &mut u64, field: &str| {
+            update_bytes(h, &(field.len() as u64).to_le_bytes());
+            update_bytes(h, field.as_bytes());
+            update_bytes(h, &[0x00]);
+        };
+
+        update_field(&mut hash, title);
+        update_field(&mut hash, content);
+        update_bytes(&mut hash, &(tags.len() as u64).to_le_bytes());
+        update_bytes(&mut hash, &[0x00]);
+        for tag in tags {
+            update_field(&mut hash, tag);
         }
-        if let Some(st) = state {
-            for byte in st.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x100000001b3);
+        match state {
+            Some(st) => {
+                update_bytes(&mut hash, &[0x01]);
+                update_field(&mut hash, st);
+            }
+            None => {
+                update_bytes(&mut hash, &[0x00]);
             }
         }
         format!("{:016x}", hash)
@@ -1231,5 +1245,28 @@ mod tests {
         assert!(!clean.contains("bob"));
         assert!(clean.contains("<VAULT>/.omk/daemon.sock"));
         assert!(clean.contains("<HOME>/work"));
+    }
+
+    #[test]
+    fn test_compute_version_hash_boundary_delimiters() {
+        let t1 = vec!["ab".to_string(), "c".to_string()];
+        let t2 = vec!["a".to_string(), "bc".to_string()];
+        let t3 = vec!["abc".to_string()];
+        assert_ne!(
+            KnowledgeEntity::compute_version_hash("title", "body", &t1, None),
+            KnowledgeEntity::compute_version_hash("title", "body", &t2, None)
+        );
+        assert_ne!(
+            KnowledgeEntity::compute_version_hash("title", "body", &t1, None),
+            KnowledgeEntity::compute_version_hash("title", "body", &t3, None)
+        );
+        assert_ne!(
+            KnowledgeEntity::compute_version_hash("ab", "c", &[], None),
+            KnowledgeEntity::compute_version_hash("a", "bc", &[], None)
+        );
+        assert_ne!(
+            KnowledgeEntity::compute_version_hash("title", "body", &[], None),
+            KnowledgeEntity::compute_version_hash("title", "body", &[], Some(""))
+        );
     }
 }
