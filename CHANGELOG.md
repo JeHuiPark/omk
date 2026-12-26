@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.2.2] - 2026-12-26
+
+### Bug Fixes
+
+- **vault:** Recompute content version_hash and fallback-parse plain Markdown (#26) (665823b)
+- **vault:** Replace manual YAML frontmatter parser with yaml-rust2 (#24) (4bdd469)
+
 ## [v0.2.1] - 2026-12-05
 
 ### Bug Fixes

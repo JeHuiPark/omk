@@ -34,14 +34,14 @@ dependencies = [
 
 [[package]]
 name = "omk"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "omk-core",
 ]
 
 [[package]]
 name = "omk-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "yaml-rust2",
 ]
