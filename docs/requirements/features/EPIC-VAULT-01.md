@@ -25,8 +25,10 @@
   - *Response:* `omk CLI`가 파일을 생성/수정 후 성공 응답 반환.
 - **3.1.3 Functional Requirements:**
   - 파일은 반드시 UTF-8 인코딩된 `.md` 확장자로 저장되어야 한다.
-  - 마크다운 파일의 상단에는 파일 메타데이터 관리를 위한 YAML Frontmatter(예: 태그, 생성일, 연관 엔티티)가 포함되어야 한다.
+  - `omk`가 기록하는 마크다운 파일의 상단에는 파일 메타데이터 관리를 위한 YAML Frontmatter(예: 태그, 생성일, 연관 엔티티)가 포함되어야 한다.
   - YAML Frontmatter 파싱은 **YAML 1.2 표준**을 준수하여, 플로우 시퀀스(`tags: ["a", "b"]`)뿐 아니라 멀티라인 블록 시퀀스(`tags:\n  - a\n  - b`), 따옴표 내 쉼표·콜론·이스케이프 문자가 포함된 문자열, 그리고 LF(`\n`) 및 Windows CRLF(`\r\n`) 줄바꿈을 메타데이터 유실 없이 처리해야 한다.
+  - 사용자가 외부에서 여는 `---` frontmatter 없이 직접 추가한 일반 `.md` 파일은 안전한 기본값(`source.class = USER_EXPLICIT`, `source.type = GENERAL`, `authority = 1.0`, 본문 첫 `# ` H1 제목 또는 파일명 스템)으로 폴백 파싱하여 검색·조회가 가능해야 하며, 여는 `---`로 시작했으나 닫는 구분자가 누락되거나 YAML 구문이 깨진 파일은 파싱 에러를 반환해야 한다.
+  - 마크다운 파싱 시 `sync.version_hash`는 frontmatter에 저장된 이전 해시 문자열을 신뢰하지 않고 항상 실제 파싱된 `title`, `content`, `tags`, `state`(필드·원소 경계 구분자 포함)에서 결정론적으로 재계산해야 한다. `reconcile`은 Vault `.md` 파일을 수정하지 않고 읽기 전용(SSOT)으로 유지한다.
 
 ### 3.2 REQ-VAULT-002: 지식 단건 조회 (Read Knowledge)
 - **3.2.1 Description and Priority:** 높은 우선순위. 특정 지식(파일)을 명확한 식별자(파일 경로 또는 ID)를 통해 즉각적으로 읽어옵니다.
