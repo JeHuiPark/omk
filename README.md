@@ -6,7 +6,7 @@ A standalone local knowledge vault skill with an MCP Vault Server and Session Pr
 
 ## Overview
 
-`omk` lets AI agents save, search, and reuse persistent knowledge across sessions (**Proactive Grounding**). It compiles to one standalone Rust binary with zero third-party Rust dependencies and links only the OS system `libsqlite3` library. Notes live as plain Markdown files (Single Source of Truth) indexed by SQLite FTS5.
+`omk` lets AI agents save, search, and reuse persistent knowledge across sessions (**Proactive Grounding**). It compiles to one standalone Rust binary with minimal vetted Rust dependencies and links only the OS system `libsqlite3` library. Notes live as plain Markdown files (Single Source of Truth) indexed by SQLite FTS5.
 
 ## Supported platforms
 

@@ -22,11 +22,11 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Gate 1: Governance, Zero-Dependency & SSOT Integrity Check
+  # Gate 1: Governance, Minimal-Dependency Allowlist & SSOT Integrity Check
   # (CONSTITUTION.md §2–§4, CONTRIBUTING.md)
   # ---------------------------------------------------------------------------
   governance:
-    name: "Gate 1 — Governance, Zero-Dep & SSOT Check"
+    name: "Gate 1 — Governance, Minimal-Dep & SSOT Check"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,15 +37,30 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify zero third-party crate dependencies (CONSTITUTION.md §2)
+      - name: Verify minimal approved third-party crate dependencies (CONSTITUTION.md §2)
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import re
           import subprocess
           import sys
           import tomllib
+
+          # Approved direct third-party crates for omk-core (CONSTITUTION.md §2).
+          # Adding a new crate requires prior trade-off review and tech-lead approval.
+          ALLOWED_CORE_DEPS = {"yaml-rust2"}
+          ALLOWED_LICENSES = {
+              "MIT",
+              "Apache-2.0",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "ISC",
+              "Zlib",
+              "Unicode-3.0",
+              "Unicode-DFS-2016",
+          }
 
           with open("Cargo.toml", "rb") as f:
               root_toml = tomllib.load(f)
@@ -56,15 +71,22 @@ jobs:
 
           errors = []
 
-          # 1. Workspace root must not declare third-party workspace dependencies.
+          # 1. Workspace root must not declare unapproved workspace dependencies.
           ws_deps = root_toml.get("workspace", {}).get("dependencies", {})
           if ws_deps:
               errors.append(
                   f"Cargo.toml [workspace.dependencies] must be empty, found: {list(ws_deps.keys())}"
               )
 
-          # 2. core/Cargo.toml must have zero external crate dependencies in all sections.
-          for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+          # 2. core/Cargo.toml [dependencies] must contain only allowlisted crates.
+          core_deps = core_toml.get("dependencies", {})
+          unapproved_core = sorted(set(core_deps.keys()) - ALLOWED_CORE_DEPS)
+          if unapproved_core:
+              errors.append(
+                  f"core/Cargo.toml [dependencies] contains unapproved crate(s) (CONSTITUTION.md §2): "
+                  f"{unapproved_core} (allowed: {sorted(ALLOWED_CORE_DEPS)})"
+              )
+          for section in ("dev-dependencies", "build-dependencies"):
               deps = core_toml.get(section, {})
               if deps:
                   errors.append(
@@ -78,7 +100,7 @@ jobs:
                           f"core/Cargo.toml [target.{target}.{section}] must be empty, found: {list(deps.keys())}"
                       )
 
-          # 3. skill/Cargo.toml may only depend on the local path crate omk-core.
+          # 3. skill/Cargo.toml may only depend on the local path crate omk-core (Core Isolation).
           skill_deps = skill_toml.get("dependencies", {})
           omk_core_dep = skill_deps.get("omk-core")
           if (
@@ -105,24 +127,85 @@ jobs:
                           f"skill/Cargo.toml [target.{target}.{section}] must be empty, found: {list(deps.keys())}"
                       )
 
-          # 4. Resolved Cargo.lock / metadata graph must contain only omk and omk-core.
+          # 4. Resolved Cargo.lock / metadata graph must match --locked, disallow proc-macros,
+          #    and only include permissive-licensed crates reachable from approved direct deps.
           meta_raw = subprocess.check_output(
               ["cargo", "metadata", "--format-version", "1", "--locked"],
               text=True,
           )
           meta = json.loads(meta_raw)
-          packages = sorted(p["name"] for p in meta.get("packages", []))
-          if packages != ["omk", "omk-core"]:
-              errors.append(
-                  f"Resolved Cargo dependency graph must contain only ['omk', 'omk-core'], found: {packages}"
-              )
+          ws_members = set(meta.get("workspace_members", []))
+          pkgs_by_id = {p["id"]: p for p in meta.get("packages", [])}
+          resolve_nodes = {
+              n["id"]: n for n in meta.get("resolve", {}).get("nodes", [])
+          }
+
+          # Verify workspace direct dependencies in resolved graph.
+          for ws_id in ws_members:
+              ws_pkg = pkgs_by_id[ws_id]
+              ws_name = ws_pkg["name"]
+              direct_names = {
+                  pkgs_by_id[dep["pkg"]]["name"]
+                  for dep in resolve_nodes[ws_id].get("deps", [])
+              }
+              if ws_name == "omk":
+                  if direct_names != {"omk-core"}:
+                      errors.append(
+                          f"Resolved direct dependencies of 'omk' must be ['omk-core'], found: {sorted(direct_names)}"
+                      )
+              elif ws_name == "omk-core":
+                  extra = sorted(direct_names - ALLOWED_CORE_DEPS)
+                  if extra:
+                      errors.append(
+                          f"Resolved direct dependencies of 'omk-core' include unapproved crate(s): {extra}"
+                      )
+              else:
+                  errors.append(f"Unexpected workspace member package: {ws_name!r}")
+
+          # Verify every third-party package is reachable, has no proc-macro target, and uses an approved license.
+          reachable = set()
+          stack = list(ws_members)
+          while stack:
+              cur = stack.pop()
+              if cur in reachable:
+                  continue
+              reachable.add(cur)
+              for dep in resolve_nodes.get(cur, {}).get("deps", []):
+                  stack.append(dep["pkg"])
+
+          third_party_names = []
+          for pkg_id, pkg in pkgs_by_id.items():
+              if pkg_id in ws_members:
+                  continue
+              name = pkg["name"]
+              third_party_names.append(f"{name}@{pkg['version']}")
+              if pkg_id not in reachable:
+                  errors.append(f"Unreachable third-party package in Cargo.lock: {name}@{pkg['version']}")
+              for target in pkg.get("targets", []):
+                  if "proc-macro" in target.get("kind", []):
+                      errors.append(
+                          f"Proc-macro third-party crate disallowed (CONSTITUTION.md §2): {name}@{pkg['version']}"
+                      )
+              lic = (pkg.get("license") or "").strip()
+              lic_tokens = [
+                  tok.strip("() ")
+                  for tok in re.split(r"\bOR\b|\bAND\b|/", lic)
+                  if tok.strip("() ")
+              ]
+              if not lic_tokens or not any(tok in ALLOWED_LICENSES for tok in lic_tokens):
+                  errors.append(
+                      f"Third-party crate {name}@{pkg['version']} has unapproved license: {lic!r}"
+                  )
 
           if errors:
               for err in errors:
                   print(f"::error::{err}", file=sys.stderr)
               sys.exit(1)
 
-          print("Gate 1.1 passed: zero third-party crate dependencies verified.")
+          print(
+              "Gate 1.1 passed: minimal approved external dependencies verified "
+              f"(direct={sorted(core_deps.keys())}, resolved_third_party={sorted(third_party_names)})."
+          )
           PY
 
       - name: Verify Knowledge Map & SSOT link integrity (CONSTITUTION.md §4)
@@ -332,7 +415,7 @@ jobs:
         if: runner.os == 'macOS'
         run: sqlite3 --version
 
-      # Zero external Rust crates means clean builds finish in seconds without registry cache overhead.
+      # Minimal vetted Rust crates (without proc-macros) keep clean builds fast.
       - name: Run workspace unit and integration tests with warnings denied
         env:
           RUSTFLAGS: "-D warnings"

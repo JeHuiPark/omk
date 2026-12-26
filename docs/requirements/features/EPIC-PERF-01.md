@@ -260,8 +260,8 @@ T_{\text{year}} &= 250 \text{ days/year} \times 80 \text{ turns/day} = 20,000 \t
   - 무변경 상태에서 `reconcile` 시 본문 파싱 횟수는 $N$과 무관하게 **$0$회**여야 한다.
   - FTS5 역인덱스 및 SQL 인덱스 푸시다운을 통해 `search_knowledge`의 P95 지연 시간은 $N = 3,000$에서도 **$4.0\text{ ms}$ 이하**를 유지해야 한다.
 
-### 4.3 Backward Compatibility & Zero External Dependencies (`CONSTITUTION.md` §1, §2)
-- 모든 최적화(영속 UDS 연결, 블로킹 `accept` + Self-wake, SQLite 커넥션 풀, 증분 `reconcile`, 2단계 FTS5 폴백, `omk bench`)는 외부 서드파티 크레이트 추가 없이 Rust 표준 라이브러리(`std`)와 시스템 `libsqlite3` C ABI만으로 구현되어야 한다.
+### 4.3 Backward Compatibility & Minimal External Dependencies (`CONSTITUTION.md` §1, §2)
+- 모든 성능 최적화(영속 UDS 연결, 블로킹 `accept` + Self-wake, SQLite 커넥션 풀, 증분 `reconcile`, 2단계 FTS5 폴백, `omk bench`)는 Rust 표준 라이브러리(`std`)와 시스템 `libsqlite3` C ABI만으로 구현하며, 코어의 승인된 외부 크레이트 도입은 [`CONSTITUTION.md`](../../../CONSTITUTION.md) §2의 외부 의존성 최소화 및 Allowlist 통제 기준을 따른다.
 - 기존 MCP 프로토콜(`EPIC-IPC-01`) 및 관측성 로그 포맷(`EPIC-OBS-01`)과의 100% 하위 호환성을 유지해야 한다.
 
 ---
