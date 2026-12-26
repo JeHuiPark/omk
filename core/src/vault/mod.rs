@@ -303,15 +303,20 @@ impl LocalMarkdownDocumentStore {
         out
     }
 
-    /// Parses a Markdown file with YAML 1.2 Frontmatter back into a [`KnowledgeEntity`] (`REQ-VAULT-001`, `REQ-VAULT-002`).
+    /// Parses a Markdown file with optional YAML 1.2 Frontmatter into a [`KnowledgeEntity`] (`REQ-VAULT-001`, `REQ-VAULT-002`).
     ///
-    /// Supports both LF (`\n`) and Windows CRLF (`\r\n`) line endings, inline flow sequences,
-    /// multi-line block sequences (e.g. `tags:\n  - ...`), and quoted YAML scalars containing
-    /// commas, colons, or escape sequences.
+    /// - Supports both LF (`\n`) and Windows CRLF (`\r\n`) line endings, inline flow sequences,
+    ///   multi-line block sequences (e.g. `tags:\n  - ...`), and quoted YAML scalars containing
+    ///   commas, colons, or escape sequences.
+    /// - Plain Markdown files without an opening `---` frontmatter delimiter fall back to safe
+    ///   defaults (`USER_EXPLICIT`, `GENERAL`, `authority = 1.0`, first H1 `# ` heading or `fallback_id`).
+    /// - Always recomputes `sync.version_hash` from the parsed title, content, tags, and state
+    ///   rather than trusting potentially stale frontmatter hashes (`#19`, `REQ-PERF-002`).
     ///
     /// # Errors
-    /// Returns [`OmkError::InternalError`] if the frontmatter delimiters are missing or the YAML
-    /// block is malformed, or [`OmkError::InvalidParams`] if an enum field has an invalid value.
+    /// Returns [`OmkError::InternalError`] if a file starts with `---` but is missing its closing
+    /// delimiter or contains malformed YAML, or [`OmkError::InvalidParams`] if an enum field has
+    /// an invalid value.
     pub fn parse_markdown(fallback_id: &str, raw: &str) -> Result<KnowledgeEntity, OmkError> {
         let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let normalized: Cow<'_, str> = if without_bom.contains("\r\n") {
@@ -320,7 +325,44 @@ impl LocalMarkdownDocumentStore {
             Cow::Borrowed(without_bom)
         };
 
-        let (yaml_block, body_raw) = split_yaml_frontmatter(fallback_id, normalized.as_ref())?;
+        let Some((yaml_block, body_raw)) = split_yaml_frontmatter(fallback_id, normalized.as_ref())?
+        else {
+            // Plain Markdown fallback (no opening `---` frontmatter delimiter)
+            let content = normalized
+                .as_ref()
+                .strip_suffix('\n')
+                .unwrap_or(normalized.as_ref())
+                .to_string();
+            let title = extract_first_h1_heading(&content).unwrap_or_else(|| fallback_id.to_string());
+            let source_class = SourceClass::UserExplicit;
+            let source_type = SourceType::General;
+            let tags = Vec::new();
+            let version_hash =
+                KnowledgeEntity::compute_version_hash(&title, &content, &tags, None);
+            return Ok(KnowledgeEntity {
+                id: fallback_id.to_string(),
+                title,
+                source: SourceProvenance {
+                    class: source_class,
+                    source_type,
+                    provider: "local".to_string(),
+                    uri: None,
+                    external_id: None,
+                },
+                sync: SyncMetadata {
+                    strategy: source_type.default_sync_strategy(),
+                    last_synced_at: "1970-01-01T00:00:00Z".to_string(),
+                    version_hash,
+                },
+                authority: source_class.default_authority(),
+                tags,
+                author: None,
+                state: None,
+                created_at: 0,
+                content,
+            });
+        };
+
         let content = body_raw.strip_suffix('\n').unwrap_or(body_raw).to_string();
 
         let mut id = fallback_id.to_string();
@@ -332,7 +374,6 @@ impl LocalMarkdownDocumentStore {
         let mut external_id = None;
         let mut sync_strategy = None;
         let mut last_synced_at = "1970-01-01T00:00:00Z".to_string();
-        let mut version_hash = String::new();
         let mut authority = None;
         let mut tags = Vec::new();
         let mut author = None;
@@ -412,11 +453,6 @@ impl LocalMarkdownDocumentStore {
                             {
                                 last_synced_at = v;
                             }
-                            if let Some(v) = yaml_lookup(sync_node, "version_hash")
-                                .and_then(yaml_scalar_to_string)
-                            {
-                                version_hash = v;
-                            }
                         }
 
                         if let Some(metrics_node) = yaml_lookup(root, "metrics") {
@@ -439,10 +475,10 @@ impl LocalMarkdownDocumentStore {
 
         let final_strategy = sync_strategy.unwrap_or_else(|| source_type.default_sync_strategy());
         let final_authority = authority.unwrap_or_else(|| source_class.default_authority());
-        if version_hash.is_empty() {
-            version_hash =
-                KnowledgeEntity::compute_version_hash(&title, &content, &tags, state.as_deref());
-        }
+        // Always derive version_hash from actual parsed content/metadata so manual Vault edits
+        // cannot stay stuck behind a stale frontmatter hash (#19, REQ-PERF-002).
+        let version_hash =
+            KnowledgeEntity::compute_version_hash(&title, &content, &tags, state.as_deref());
 
         Ok(KnowledgeEntity {
             id,
@@ -708,29 +744,53 @@ fn escape_yaml_str(s: &str) -> String {
 fn split_yaml_frontmatter<'a>(
     fallback_id: &str,
     normalized: &'a str,
-) -> Result<(&'a str, &'a str), OmkError> {
-    let rest = normalized.strip_prefix("---\n").ok_or_else(|| {
-        OmkError::InternalError(format!(
-            "Document '{}' is missing opening YAML frontmatter delimiter '---'",
+) -> Result<Option<(&'a str, &'a str)>, OmkError> {
+    if normalized == "---" {
+        return Err(OmkError::InternalError(format!(
+            "Document '{}' is missing closing YAML frontmatter delimiter '---'",
             fallback_id
-        ))
-    })?;
+        )));
+    }
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return Ok(None);
+    };
     if let Some(after_empty) = rest.strip_prefix("---\n") {
-        return Ok(("", after_empty));
+        return Ok(Some(("", after_empty)));
     }
     if rest == "---" {
-        return Ok(("", ""));
+        return Ok(Some(("", "")));
     }
     if let Some(end_idx) = rest.find("\n---\n") {
-        return Ok((&rest[..end_idx], &rest[end_idx + 5..]));
+        return Ok(Some((&rest[..end_idx], &rest[end_idx + 5..])));
     }
     if let Some(yaml_only) = rest.strip_suffix("\n---") {
-        return Ok((yaml_only, ""));
+        return Ok(Some((yaml_only, "")));
     }
     Err(OmkError::InternalError(format!(
         "Document '{}' is missing closing YAML frontmatter delimiter '---'",
         fallback_id
     )))
+}
+
+fn extract_first_h1_heading(markdown: &str) -> Option<String> {
+    let mut in_code_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let heading = rest.trim().trim_end_matches('#').trim();
+            if !heading.is_empty() {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn yaml_lookup<'a>(node: &'a Yaml, key: &str) -> Option<&'a Yaml> {
@@ -817,9 +877,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let store = LocalMarkdownDocumentStore::new(&tmp).expect("create store");
 
+        let title = "Payment System Architecture".to_string();
+        let content = "# Overview\nThis is the payment architecture specification.".to_string();
+        let tags = vec!["architecture".to_string(), "payment".to_string()];
+        let version_hash = KnowledgeEntity::compute_version_hash(&title, &content, &tags, None);
         let entity = KnowledgeEntity {
             id: "payment-arch-01".to_string(),
-            title: "Payment System Architecture".to_string(),
+            title,
             source: SourceProvenance {
                 class: SourceClass::ExternalSync,
                 source_type: SourceType::Wiki,
@@ -830,14 +894,14 @@ mod tests {
             sync: SyncMetadata {
                 strategy: SyncStrategy::UpsertFull,
                 last_synced_at: "2026-07-17T16:15:00Z".to_string(),
-                version_hash: "a1b2c3d4e5f60718".to_string(),
+                version_hash,
             },
             authority: 0.9,
-            tags: vec!["architecture".to_string(), "payment".to_string()],
+            tags,
             author: Some("alice@company.com".to_string()),
             state: None,
             created_at: 1_752_768_900,
-            content: "# Overview\nThis is the payment architecture specification.".to_string(),
+            content,
         };
 
         let rel_path = store.put_document(&entity).expect("put document");
@@ -936,6 +1000,13 @@ mod tests {
         assert_eq!(empty_doc.tags, Vec::<String>::new());
         assert_eq!(empty_doc.content, "Just body.");
 
+        // Unclosed frontmatter delimiter returns InternalError
+        let unclosed_fm = "---\ntitle: \"Broken\"\nno closing delimiter";
+        assert!(matches!(
+            LocalMarkdownDocumentStore::parse_markdown("unclosed-fm", unclosed_fm),
+            Err(OmkError::InternalError(_))
+        ));
+
         // Malformed YAML syntax returns InternalError cleanly without panicking
         let bad_yaml = "---\ntags: [unclosed\n---\nBody\n";
         assert!(matches!(
@@ -949,5 +1020,62 @@ mod tests {
             LocalMarkdownDocumentStore::parse_markdown("seq-root", seq_root),
             Err(OmkError::InternalError(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_markdown_always_recomputes_version_hash_and_plain_md_fallback() {
+        // 1. Stale frontmatter sync.version_hash must be ignored and recomputed from content (#19)
+        let edited_md = concat!(
+            "---\n",
+            "id: \"staging-api-gateway-port\"\n",
+            "title: \"Staging Gateway Port\"\n",
+            "sync:\n",
+            "  strategy: \"UPSERT_FULL\"\n",
+            "  last_synced_at: \"2026-12-01T00:00:00Z\"\n",
+            "  version_hash: \"deadbeef00000000\"\n",
+            "tags: [\"infra\", \"gateway\"]\n",
+            "---\n",
+            "Gateway port is now 9443.\n",
+        );
+        let parsed = LocalMarkdownDocumentStore::parse_markdown("staging-api-gateway-port", edited_md)
+            .expect("parse manually edited markdown");
+        let expected_hash = KnowledgeEntity::compute_version_hash(
+            "Staging Gateway Port",
+            "Gateway port is now 9443.",
+            &["infra".to_string(), "gateway".to_string()],
+            None,
+        );
+        assert_ne!(parsed.sync.version_hash, "deadbeef00000000");
+        assert_eq!(parsed.sync.version_hash, expected_hash);
+
+        // 2. Plain Markdown without opening `---` falls back to safe defaults + first H1 outside code fences
+        let plain_with_h1 = concat!(
+            "```bash\n",
+            "# shell comment inside code fence\n",
+            "echo ok\n",
+            "```\n\n",
+            "# Manual Firewall Rule\n\n",
+            "Allow TCP 9443 from VPC.\n",
+        );
+        let plain_doc =
+            LocalMarkdownDocumentStore::parse_markdown("manual-firewall-rule", plain_with_h1)
+                .expect("fallback parse plain markdown with H1");
+        assert_eq!(plain_doc.id, "manual-firewall-rule");
+        assert_eq!(plain_doc.title, "Manual Firewall Rule");
+        assert_eq!(plain_doc.source.class, SourceClass::UserExplicit);
+        assert_eq!(plain_doc.source.source_type, SourceType::General);
+        assert!((plain_doc.authority - 1.0).abs() < f64::EPSILON);
+        assert!(plain_doc.tags.is_empty());
+        assert_eq!(
+            plain_doc.sync.version_hash,
+            KnowledgeEntity::compute_version_hash(&plain_doc.title, &plain_doc.content, &[], None)
+        );
+
+        // 3. Plain Markdown without any H1 falls back to filename stem
+        let plain_no_h1 = "Simple note without heading or frontmatter.\n";
+        let stem_doc = LocalMarkdownDocumentStore::parse_markdown("quick-note", plain_no_h1)
+            .expect("fallback parse plain markdown without H1");
+        assert_eq!(stem_doc.title, "quick-note");
+        assert_eq!(stem_doc.content, "Simple note without heading or frontmatter.");
     }
 }

@@ -829,4 +829,166 @@ mod tests {
         assert!(hashes.contains_key("vault-only-doc"));
         assert!(!hashes.contains_key("orphan-idx"));
     }
+
+    #[test]
+    fn test_reconcile_reindexes_manual_edits_plain_md_and_preserves_touch_noop() {
+        use crate::index::SqliteFtsIndexStore;
+        use std::fs;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "omk_reconcile_manual_edit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault_dir = tmp.join("vault");
+        let db_path = tmp.join("index.db");
+
+        let doc_store = Arc::new(LocalMarkdownDocumentStore::new(&vault_dir).expect("vault"));
+        let idx_store = Arc::new(SqliteFtsIndexStore::new(&db_path).expect("sqlite index"));
+        let pipeline = KnowledgePipeline::new(doc_store.clone(), idx_store.clone());
+
+        // 1. Seed initial document via upsert_knowledge
+        pipeline
+            .upsert_knowledge(UpsertCommand {
+                id: Some("staging-api-gateway-port".to_string()),
+                title: "Staging API Gateway Port".to_string(),
+                content: "Staging gateway listens on port 8443.".to_string(),
+                source_class: SourceClass::UserExplicit,
+                source_type: SourceType::Wiki,
+                provider: "local".to_string(),
+                uri: None,
+                external_id: None,
+                sync_strategy: None,
+                authority: None,
+                tags: vec!["ab".to_string(), "c".to_string()],
+                author: None,
+                state: None,
+            })
+            .expect("seed document");
+
+        let md_path = vault_dir.join("staging-api-gateway-port.md");
+
+        // 2. Manually edit body (8443 -> 9443) WITHOUT modifying frontmatter sync.version_hash
+        let original_raw = fs::read_to_string(&md_path).expect("read md");
+        let edited_raw = original_raw.replace("8443", "9443 (updated)");
+        fs::write(&md_path, &edited_raw).expect("write manually edited md");
+
+        let rep1 = pipeline.reconcile().expect("reconcile manual body edit");
+        assert_eq!(rep1.reindexed_count, 1);
+
+        // Vault SSOT file must remain read-only (untouched by reconcile)
+        assert_eq!(
+            fs::read_to_string(&md_path).expect("read md after reconcile"),
+            edited_raw
+        );
+
+        let hits_new = pipeline
+            .search_knowledge(SearchQuery {
+                query: Some("9443".to_string()),
+                filters: SearchFilters::default(),
+                limit: 5,
+            })
+            .expect("search 9443");
+        assert_eq!(hits_new.len(), 1);
+        assert_eq!(hits_new[0].id, "staging-api-gateway-port");
+
+        let hits_old = pipeline
+            .search_knowledge(SearchQuery {
+                query: Some("8443".to_string()),
+                filters: SearchFilters::default(),
+                limit: 5,
+            })
+            .expect("search 8443");
+        assert!(
+            hits_old.is_empty(),
+            "stale 8443 term must not remain in FTS5 after reconcile"
+        );
+
+        // 3. Manually edit tags across boundary (["ab", "c"] -> block sequence ["a", "bc"])
+        let tag_edited_raw = edited_raw.replace(
+            "tags: [\"ab\", \"c\"]",
+            "tags:\n  - a\n  - bc",
+        );
+        fs::write(&md_path, &tag_edited_raw).expect("write manually edited tags");
+
+        let rep2 = pipeline.reconcile().expect("reconcile manual tag edit");
+        assert_eq!(rep2.reindexed_count, 1);
+
+        let tag_new = pipeline
+            .search_knowledge(SearchQuery {
+                query: None,
+                filters: SearchFilters {
+                    tags: vec!["a".to_string(), "bc".to_string()],
+                    ..SearchFilters::default()
+                },
+                limit: 5,
+            })
+            .expect("search new tags");
+        assert_eq!(tag_new.len(), 1);
+
+        let tag_old = pipeline
+            .search_knowledge(SearchQuery {
+                query: None,
+                filters: SearchFilters {
+                    tags: vec!["ab".to_string()],
+                    ..SearchFilters::default()
+                },
+                limit: 5,
+            })
+            .expect("search removed tag");
+        assert!(tag_old.is_empty());
+
+        // 4. Metadata-only / touch-equivalent edit (YAML comment changes size/mtime, content unchanged)
+        let tx_before_touch = idx_store.tx_commit_count();
+        let touched_raw = tag_edited_raw.replacen("---\n", "---\n# touched comment\n", 1);
+        fs::write(&md_path, &touched_raw).expect("write comment-only edit");
+
+        let rep3 = pipeline.reconcile().expect("reconcile touch-only edit");
+        assert_eq!(rep3.reindexed_count, 0);
+        assert_eq!(
+            idx_store.tx_commit_count(),
+            tx_before_touch,
+            "touch-only edit must not trigger redundant FTS5 transaction"
+        );
+
+        // Next reconcile must satisfy MET-STATIC-04 (0 Markdown body parses)
+        doc_store.reset_counters();
+        let rep4 = pipeline.reconcile().expect("subsequent noop reconcile");
+        assert_eq!(rep4.reindexed_count, 0);
+        assert_eq!(
+            doc_store.parse_count(),
+            0,
+            "MET-STATIC-04: unchanged file after touch backfill must require 0 parses"
+        );
+
+        // 5. Add plain Markdown file without frontmatter + malformed frontmatter file
+        let plain_path = vault_dir.join("manual-firewall-rule.md");
+        fs::write(
+            &plain_path,
+            "# Manual Firewall Rule\n\nAllow ingress port 9443 on staging.\n",
+        )
+        .expect("write plain md");
+        let broken_path = vault_dir.join("broken-frontmatter.md");
+        fs::write(&broken_path, "---\ntitle: \"Unclosed\nno closing fence\n")
+            .expect("write broken md");
+
+        let rep5 = pipeline
+            .reconcile()
+            .expect("reconcile plain and broken markdown");
+        assert_eq!(rep5.reindexed_count, 1);
+
+        let plain_hits = pipeline
+            .search_knowledge(SearchQuery {
+                query: Some("Firewall".to_string()),
+                filters: SearchFilters::default(),
+                limit: 5,
+            })
+            .expect("search plain markdown");
+        assert_eq!(plain_hits.len(), 1);
+        assert_eq!(plain_hits[0].id, "manual-firewall-rule");
+        assert_eq!(plain_hits[0].title, "Manual Firewall Rule");
+        assert_eq!(plain_hits[0].source_class, "USER_EXPLICIT");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
